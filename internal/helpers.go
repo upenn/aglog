@@ -45,7 +45,15 @@ func parseAt(s string) (string, error) {
 	if err != nil {
 		return "", invalidAtError(raw, err)
 	}
-	return t.UTC().Format(time.RFC3339), nil
+	utc := t.UTC()
+	// Offset normalization can carry a boundary instant into year 10000 or
+	// -1, which time.Format would render with a sign and RFC3339's 4-digit
+	// year grammar cannot read back. Reject it here so every CLI/MCP surface
+	// sees the same error instead of storing an unreadable timestamp.
+	if utc.Year() < 0 || utc.Year() > 9999 {
+		return "", invalidAtError(raw, fmt.Errorf("normalized UTC year %d is outside RFC3339's 0000-9999 range", utc.Year()))
+	}
+	return utc.Format(time.RFC3339), nil
 }
 
 // normalizeRFC3339Designators applies RFC3339's permitted lowercase t/z

@@ -161,6 +161,7 @@ func mcpQueryTool(_ context.Context, _ *mcp.CallToolRequest, in mcpQueryIn) (*mc
 type mcpLogIn struct {
 	Kind      mcpLogKind `json:"kind" jsonschema:"decide|document|fix|implement|investigate|verify"`
 	Summary   string     `json:"summary" jsonschema:"one-line summary"`
+	At        string     `json:"at,omitempty" jsonschema:"optional explicit RFC3339 timestamp, normalized to UTC whole seconds; shared by the Activity and every artifact this call creates"`
 	Detail    string     `json:"detail,omitempty" jsonschema:"detail payload (inline text)"`
 	Mentions  []string   `json:"mentions,omitempty" jsonschema:"concept labels to mention"`
 	Artifacts []string   `json:"artifacts,omitempty" jsonschema:"produced artifact locators (path/ARN/URI) — the generic Artifact identity; use aglog_artifact to attach kind/label/properties"`
@@ -205,6 +206,9 @@ func normalizeMCPLocators(entries []string) []string {
 // without the flag/stdin plumbing: same vocabularies, same reconciled
 // rules (repo requires artifacts/locator-or-commit; commit is exclusive
 // with artifacts/locator), same state-file binding, same document shape.
+// `at` is parsed with the CLI's strict parseAt before any write, then the
+// shared write batch stamps the Activity and every artifact it creates with
+// the same normalized value.
 func mcpLogTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLogIn) (*mcp.CallToolResult, mcpLogOut, error) {
 	kind := string(in.Kind)
 	if !slices.Contains(activityKinds, kind) {
@@ -217,6 +221,14 @@ func mcpLogTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLogIn) (*mcp.Ca
 	if outcome != "" && !slices.Contains(activityOutcomes, outcome) {
 		return nil, mcpLogOut{}, fmt.Errorf("unknown outcome %q (allowed: %s)", outcome, strings.Join(activityOutcomes, ", "))
 	}
+	// Explicit at is validated/normalized BEFORE any state/DB write, matching
+	// CmdLog's --at ordering: an invalid value cannot leave an Activity,
+	// Artifact, Concept, or state-file advance behind.
+	explicitAt, err := parseAt(in.At)
+	if err != nil {
+		return nil, mcpLogOut{}, err
+	}
+
 	// Normalize BEFORE the reconciled guards: len(in.Artifacts) is not a
 	// valid proxy for "will write an artifact" when entries may be blank.
 	artifactLocators := normalizeMCPLocators(in.Artifacts)
@@ -256,7 +268,7 @@ func mcpLogTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLogIn) (*mcp.Ca
 	}
 	// ONE commit per logical event (Task 18h): the CLI's batched write
 	// path, mirrored here — the MCP tools inherit the same cadence.
-	b := newWriteBatch(c)
+	b := newWriteBatchAt(c, explicitAt)
 	// Activity-level attribution (Task 18g) — the CLI's --actor semantics
 	// via the shared resolver: absent resolves to [session.actor] at write
 	// time; name entries resolve only pre-existing actors; name:type may
@@ -310,7 +322,7 @@ func mcpLogTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLogIn) (*mcp.Ca
 		"@type":    "Activity",
 		"kind":     kind,
 		"summary":  in.Summary,
-		"at":       nowUTC(),
+		"at":       b.timestamp(),
 		"session":  sid,
 		"mentions": mentionIDs,
 		"produced": artifactIDs,
@@ -345,6 +357,7 @@ func mcpLogTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLogIn) (*mcp.Ca
 
 type mcpKnowIn struct {
 	Statement  string   `json:"statement" jsonschema:"durable lesson statement"`
+	At         string   `json:"at,omitempty" jsonschema:"optional explicit RFC3339 timestamp, normalized to UTC whole seconds, for the Knowledge"`
 	About      []string `json:"about,omitempty" jsonschema:"concept labels the statement is about"`
 	Detail     string   `json:"detail,omitempty" jsonschema:"detail payload (inline text)"`
 	References []string `json:"references,omitempty" jsonschema:"Artifact ids this knowledge is about (Knowledge.references; validated to exist)"`
@@ -362,6 +375,12 @@ func mcpKnowTool(_ context.Context, _ *mcp.CallToolRequest, in mcpKnowIn) (*mcp.
 	statement := strings.TrimSpace(in.Statement)
 	if statement == "" {
 		return nil, mcpKnowOut{}, errors.New("know requires a statement")
+	}
+	// Validate/normalize before any state or DB write: an invalid at cannot
+	// leave the Knowledge or its about-concepts behind (CmdKnow's rule).
+	explicitAt, err := parseAt(in.At)
+	if err != nil {
+		return nil, mcpKnowOut{}, err
 	}
 	st, found, err := ReadState()
 	if err != nil {
@@ -384,7 +403,7 @@ func mcpKnowTool(_ context.Context, _ *mcp.CallToolRequest, in mcpKnowIn) (*mcp.
 	}
 	// ONE commit per logical event (Task 18h) — the CLI's batched write
 	// path, mirrored here.
-	b := newWriteBatch(c)
+	b := newWriteBatchAt(c, explicitAt)
 	aboutIDs, err := b.addConcepts(in.About)
 	if err != nil {
 		return nil, mcpKnowOut{}, err
@@ -392,7 +411,7 @@ func mcpKnowTool(_ context.Context, _ *mcp.CallToolRequest, in mcpKnowIn) (*mcp.
 	doc := map[string]any{
 		"@type":     "Knowledge",
 		"statement": statement,
-		"at":        nowUTC(),
+		"at":        b.timestamp(),
 		"about":     aboutIDs, // required Set
 	}
 	if in.Detail != "" {
@@ -420,6 +439,7 @@ func mcpKnowTool(_ context.Context, _ *mcp.CallToolRequest, in mcpKnowIn) (*mcp.
 type mcpArtifactIn struct {
 	Kind    string `json:"kind" jsonschema:"namespaced kind, e.g. aws:ec2:instance (required)"`
 	Locator string `json:"locator" jsonschema:"stable external-object locator: path, ARN or URI (required)"`
+	At      string `json:"at,omitempty" jsonschema:"optional explicit RFC3339 timestamp; normalized to UTC whole seconds; asserted on create and upsert, preserved when omitted"`
 	Label   string `json:"label,omitempty" jsonschema:"human display label"`
 	// Properties is raw JSON, not map[string]any: sys:JSON accepts any
 	// JSON value (object, array, scalar, null), and decoding into
@@ -439,13 +459,21 @@ type mcpArtifactOut struct {
 }
 
 // mcpArtifactTool is the MCP twin of `aglog artifact add`: the same shared
-// upsert core (artifactUpsert), no timestamp, no project/session. It writes
-// exactly one Artifact by locator; project visibility is link-derived —
-// attach the artifact with aglog_log references/locator or aglog_link.
+// upsert core (artifactUpsert), with an optional explicit at and no
+// project/session. It writes exactly one Artifact by locator; project
+// visibility is link-derived — attach the artifact with aglog_log
+// references/locator or aglog_link.
 func mcpArtifactTool(_ context.Context, _ *mcp.CallToolRequest, in mcpArtifactIn) (*mcp.CallToolResult, mcpArtifactOut, error) {
 	if strings.TrimSpace(in.Kind) == "" || strings.TrimSpace(in.Locator) == "" {
 		return nil, mcpArtifactOut{}, errors.New("artifact requires kind and locator")
 	}
+	// Same strict validation and normalization as `artifact add --at`, done
+	// before properties parsing and before any write.
+	explicitAt, err := parseAt(in.At)
+	if err != nil {
+		return nil, mcpArtifactOut{}, err
+	}
+
 	// properties is arbitrary JSON (sys:JSON), so decode the raw input
 	// with UseNumber: map[string]any would reject arrays/scalars/null and
 	// float64 would round integers > 2^53.
@@ -459,7 +487,7 @@ func mcpArtifactTool(_ context.Context, _ *mcp.CallToolRequest, in mcpArtifactIn
 	c := NewClient(LoadConfig())
 	id, err := artifactUpsert(c, artifactUpsertInput{
 		Locator: in.Locator, Kind: in.Kind, Label: in.Label,
-		Properties: props, HasProperties: hasProps,
+		Properties: props, HasProperties: hasProps, At: explicitAt,
 	}, "aglog")
 	if err != nil {
 		return nil, mcpArtifactOut{}, err
@@ -734,17 +762,17 @@ func NewMCPServer() *mcp.Server {
 	}, mcpQueryTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_log",
-		Description: "Record one Activity in the active session (kind: decide|document|fix|implement|investigate|verify). actors are attribution entries (name, or name:type to create a new actor with explicit provenance; absent = the session's primary actor). artifacts and locator are produced Artifact locators (path/ARN/URI — the generic migration-007 identity); use aglog_artifact to attach kind/label/properties to one. references are Artifact ids the activity is ABOUT (Activity.references, validated to exist), distinct from produced. repo requires artifacts/locator or commit; commit (a repo-state pin) cannot be combined with artifacts/locator. There is no project/session parameter: project visibility is link-derived — an in-scope activity's produced/references edges bring artifacts into the project graph.",
+		Description: "Record one Activity in the active session (kind: decide|document|fix|implement|investigate|verify). actors are attribution entries (name, or name:type to create a new actor with explicit provenance; absent = the session's primary actor). artifacts and locator are produced Artifact locators (path/ARN/URI — the generic migration-007 identity); use aglog_artifact to attach kind/label/properties to one. references are Artifact ids the activity is ABOUT (Activity.references, validated to exist), distinct from produced. repo requires artifacts/locator or commit; commit (a repo-state pin) cannot be combined with artifacts/locator. at is an optional explicit RFC3339 timestamp, normalized to UTC whole seconds and shared by the Activity and every artifact this call creates; invalid values are rejected before any write. There is no project/session parameter: project visibility is link-derived — an in-scope activity's produced/references edges bring artifacts into the project graph.",
 		InputSchema: mcpLogInSchema,
 	}, mcpLogTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_know",
-		Description: "Record a durable lesson (Knowledge), attributed to the active session's last activity. about names Concepts; references are Artifact ids the lesson is about (Knowledge.references, validated to exist) — the migration-007 external-object edge, distinct from about. Project visibility is link-derived through discovered_in and references; there is no project parameter.",
+		Description: "Record a durable lesson (Knowledge), attributed to the active session's last activity. about names Concepts; references are Artifact ids the lesson is about (Knowledge.references, validated to exist) — the migration-007 external-object edge, distinct from about. at is an optional explicit RFC3339 timestamp, normalized to UTC whole seconds, for the Knowledge; invalid values are rejected before any write. Project visibility is link-derived through discovered_in and references; there is no project parameter.",
 		InputSchema: mcpKnowInSchema,
 	}, mcpKnowTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_artifact",
-		Description: "Upsert one generic external-object Artifact by locator (path/ARN/URI — migration 007's stable identity, ArtifactID = sha256(locator)[:16]). kind and locator are required; label (display name) and properties (any JSON value — object, array, scalar or null — stored as sys:JSON) are optional. No timestamp parameter. Artifact.references (Set) and Artifact.part_of (single containment) are object-graph edges created with aglog_link. There is no project/session parameter and no synthetic activity: project visibility is link-derived — attach the artifact from an in-scope Activity/Knowledge with aglog_log references/locator or aglog_link.",
+		Description: "Upsert one generic external-object Artifact by locator (path/ARN/URI — migration 007's stable identity, ArtifactID = sha256(locator)[:16]). kind and locator are required; label (display name) and properties (any JSON value — object, array, scalar or null — stored as sys:JSON) are optional. at is an optional explicit RFC3339 timestamp, normalized to UTC whole seconds: it is asserted on create and upsert (an upsert with at replaces the stored Artifact.at), while omitting it preserves the stored value. Invalid at values are rejected before any write. Artifact.references (Set) and Artifact.part_of (single containment) are object-graph edges created with aglog_link. There is no project/session parameter and no synthetic activity: project visibility is link-derived — attach the artifact from an in-scope Activity/Knowledge with aglog_log references/locator or aglog_link.",
 		InputSchema: mcpArtifactInSchema,
 	}, mcpArtifactTool)
 	mcp.AddTool(s, &mcp.Tool{

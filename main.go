@@ -72,6 +72,8 @@ Explicit timestamps (--at RFC3339, UTC-normalized to whole seconds):
   ASSERTION: replaying the same seed is a first-write-wins no-op and NEVER
   rewrites the stored at. artifact add --at intentionally replaces at on an
   existing Artifact upsert; omitting it preserves the stored at.
+  MCP parity: aglog_log, aglog_know and aglog_artifact accept the same
+  optional at RFC3339 string with identical validation and write semantics.
 
 Env: AGLOG_URL AGLOG_USER AGLOG_KEY AGLOG_ACCOUNT AGLOG_DB
       AGLOG_ADOPT_OWNER (optional, migration 006: adopt tenant-less agents

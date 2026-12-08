@@ -921,7 +921,7 @@ func TestMCPToolSchemasMigration007(t *testing.T) {
 
 	artifactSchema, artifactDesc := mcpToolSchema(t, cs, "aglog_artifact")
 	artProps := mcpSchemaProps(t, artifactSchema)
-	for _, p := range []string{"kind", "locator", "label", "properties"} {
+	for _, p := range []string{"kind", "locator", "label", "properties", "at"} {
 		if _, ok := artProps[p]; !ok {
 			t.Errorf("aglog_artifact schema missing %q: %v", p, artProps)
 		}
@@ -939,22 +939,23 @@ func TestMCPToolSchemasMigration007(t *testing.T) {
 	if ap, hasAP := propSchema["additionalProperties"]; hasAP {
 		t.Errorf("aglog_artifact properties must not carry an object-only additionalProperties schema: %v", ap)
 	}
-	if _, ok := artProps["at"]; ok {
-		t.Error("aglog_artifact must not expose a timestamp parameter")
+	if _, ok := artProps["at"]; !ok {
+		t.Error("aglog_artifact must expose the optional explicit timestamp parameter")
 	}
 	required := mcpSchemaRequired(t, artifactSchema)
 	sort.Strings(required)
 	if strings.Join(required, ",") != "kind,locator" {
 		t.Errorf("aglog_artifact required = %v, want [kind locator]", required)
 	}
-	if !strings.Contains(artifactDesc, "No timestamp parameter") ||
+	if !strings.Contains(artifactDesc, "RFC3339") ||
+		!strings.Contains(artifactDesc, "at") ||
 		!strings.Contains(artifactDesc, "link-derived") {
-		t.Errorf("aglog_artifact description must explain migration-007 semantics: %q", artifactDesc)
+		t.Errorf("aglog_artifact description must explain explicit-at and migration-007 semantics: %q", artifactDesc)
 	}
 
 	logSchema, logDesc := mcpToolSchema(t, cs, "aglog_log")
 	logProps := mcpSchemaProps(t, logSchema)
-	for _, p := range []string{"references", "locator", "artifacts"} {
+	for _, p := range []string{"references", "locator", "artifacts", "at"} {
 		if _, ok := logProps[p]; !ok {
 			t.Errorf("aglog_log schema missing %q: %v", p, logProps)
 		}
@@ -963,16 +964,21 @@ func TestMCPToolSchemasMigration007(t *testing.T) {
 	if d, _ := artDesc["description"].(string); !strings.Contains(d, "path/ARN/URI") {
 		t.Errorf("aglog_log artifacts description must be the generic locator: %q", d)
 	}
-	if !strings.Contains(logDesc, "references") || !strings.Contains(logDesc, "link-derived") {
-		t.Errorf("aglog_log description must explain references and link-derived visibility: %q", logDesc)
+	if !strings.Contains(logDesc, "references") || !strings.Contains(logDesc, "link-derived") ||
+		!strings.Contains(logDesc, "RFC3339") {
+		t.Errorf("aglog_log description must explain references, link-derived visibility and explicit at: %q", logDesc)
 	}
 
 	knowSchema, knowDesc := mcpToolSchema(t, cs, "aglog_know")
 	if _, ok := mcpSchemaProps(t, knowSchema)["references"]; !ok {
 		t.Errorf("aglog_know schema missing references: %v", mcpSchemaProps(t, knowSchema))
 	}
-	if !strings.Contains(knowDesc, "references") || !strings.Contains(knowDesc, "link-derived") {
-		t.Errorf("aglog_know description must explain references and link-derived visibility: %q", knowDesc)
+	if _, ok := mcpSchemaProps(t, knowSchema)["at"]; !ok {
+		t.Errorf("aglog_know schema missing at: %v", mcpSchemaProps(t, knowSchema))
+	}
+	if !strings.Contains(knowDesc, "references") || !strings.Contains(knowDesc, "link-derived") ||
+		!strings.Contains(knowDesc, "RFC3339") {
+		t.Errorf("aglog_know description must explain references, link-derived visibility and explicit at: %q", knowDesc)
 	}
 
 	linkSchema, linkDesc := mcpToolSchema(t, cs, "aglog_link")

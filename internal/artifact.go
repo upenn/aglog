@@ -86,7 +86,10 @@ func artifactAddAt(c *Client, locator, kind, label, propertiesSpec, author, at s
 		}
 		props = v
 	}
-	return upsertArtifactAt(c, locator, kind, label, props, hasProps, author, explicitAt)
+	return artifactUpsert(c, artifactUpsertInput{
+		Locator: locator, Kind: kind, Label: label,
+		Properties: props, HasProperties: hasProps, At: explicitAt,
+	}, author)
 }
 
 // artifactUpsertInput is the transport-neutral artifact envelope: the CLI
@@ -100,13 +103,25 @@ type artifactUpsertInput struct {
 	Label         string
 	Properties    any
 	HasProperties bool
+	// At is an optional explicit RFC3339 timestamp. Callers validate and
+	// normalize it before any read or write; artifactUpsert revalidates it
+	// defensively. Empty preserves the stored at on update and uses
+	// nowUTC() on create.
+	At string
 }
 
 // artifactUpsert is the shared upsert core used by both `aglog artifact
 // add` and the aglog_artifact MCP tool: one Artifact document by locator,
-// no synthetic Activity and no project/session edge.
+// no synthetic Activity and no project/session edge. At is parsed here as
+// a defensive check even though callers normalize first. parseAt rejects
+// values whose UTC-normalized form would leave RFC3339's 0000-9999 year
+// range, so a second parse of a valid normalized value is idempotent.
 func artifactUpsert(c *Client, in artifactUpsertInput, author string) (string, error) {
-	return upsertArtifact(c, in.Locator, in.Kind, in.Label, in.Properties, in.HasProperties, author)
+	explicitAt, err := parseAt(in.At)
+	if err != nil {
+		return "", err
+	}
+	return upsertArtifactAt(c, in.Locator, in.Kind, in.Label, in.Properties, in.HasProperties, author, explicitAt)
 }
 
 // readPropertiesJSON reads a properties payload from a file or stdin (`-`)

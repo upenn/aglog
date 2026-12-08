@@ -73,6 +73,49 @@ func TestParseAtRejectsOutOfRangeOffsets(t *testing.T) {
 	}
 }
 
+func TestParseAtRejectsNormalizedYearOutsideRFC3339(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{name: "positive offset carries year 9999 into 10000", in: "9999-12-31T23:59:59-01:00"},
+		{name: "largest negative offset carries year 9999 into 10000", in: "9999-12-31T23:59:59-23:59"},
+		{name: "positive offset carries year 0000 into -1", in: "0000-01-01T00:00:00+01:00"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseAt(tc.in)
+			if err == nil {
+				t.Fatalf("parseAt(%q) = %q, want year-range error", tc.in, got)
+			}
+			if !strings.Contains(err.Error(), "--at") {
+				t.Fatalf("error should name the flag: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseAtIsIdempotentForValidTimestamps(t *testing.T) {
+	for _, in := range []string{
+		"2026-12-08T09:03:00-05:00",
+		"2026-12-08T14:03:00.987654321Z",
+		"2026-12-08t14:03:00z",
+		"9999-12-31T23:59:59Z",
+	} {
+		once, err := parseAt(in)
+		if err != nil {
+			t.Fatalf("parseAt(%q): %v", in, err)
+		}
+		twice, err := parseAt(once)
+		if err != nil {
+			t.Fatalf("parseAt(parseAt(%q)) rejected normalized value %q: %v", in, once, err)
+		}
+		if twice != once {
+			t.Fatalf("parseAt is not idempotent for %q: once=%q twice=%q", in, once, twice)
+		}
+	}
+}
+
 func TestParseAtLowercaseTZ(t *testing.T) {
 	cases := []struct {
 		name string
