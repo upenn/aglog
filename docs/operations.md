@@ -721,6 +721,14 @@ seed against the same database is a no-op (the same node, no duplicate).
 This is the fix for the 14 identical acceptance activities in the live DB;
 the live cleanup is a separate operator pass.
 
+`--at` is a **creation-time assertion** for seeded writes: it is not part of
+the seed identity, and replaying the same seed with a different `--at` never
+rewrites the stored `at` (first write wins). For `log`, that includes the
+Activity and any artifacts first created by the seeded write; an artifact
+that already existed is never restamped by `log --at`. `artifact add --at` is
+the intentional exception: on its upsert path it replaces the stored
+`Artifact.at`, while omitting `--at` preserves it.
+
 ## 10. Actor identity & tenancy (migration 006)
 
 ### 10.1 The identity rule

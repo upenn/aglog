@@ -32,6 +32,12 @@ type writeBatch struct {
 	c       *Client
 	docs    []map[string]any
 	pending []func() error // residual conditional applies, run after the event's commit
+	// at is the event's explicit timestamp (normalized RFC3339), when the
+	// caller supplied one. Empty keeps the pre-explicit-at behavior: each
+	// document stamps nowUTC() independently. A non-empty at is shared by every
+	// document created by this logical event (Activity + its artifacts),
+	// so backfill/import writes are temporally coherent.
+	at string
 	// coProjects are the EXISTING projects this event's mention set
 	// references (the co-mention derivation input, resolved once in
 	// addConcepts; nil when the event mentions no project).
@@ -39,6 +45,21 @@ type writeBatch struct {
 }
 
 func newWriteBatch(c *Client) *writeBatch { return &writeBatch{c: c} }
+
+// newWriteBatchAt builds the batch for an event with an explicit timestamp.
+// The caller must pass a parseAt-normalized value; empty is equivalent to
+// newWriteBatch (per-document nowUTC()).
+func newWriteBatchAt(c *Client, at string) *writeBatch { return &writeBatch{c: c, at: at} }
+
+// timestamp returns the event's explicit timestamp, or nowUTC() when the
+// caller did not supply one. All documents of one event use the same value
+// when at is set.
+func (b *writeBatch) timestamp() string {
+	if b.at != "" {
+		return b.at
+	}
+	return nowUTC()
+}
 
 // add appends doc to the batch, deduplicating by @id (first add wins).
 // Callers must add referenced documents first (see the ordering rule).
@@ -177,7 +198,7 @@ func (b *writeBatch) addArtifact(locator, kind, commit, repoID, author string) (
 	if _, found, err := b.c.GetOne(id); err != nil {
 		return "", err
 	} else if !found {
-		doc := map[string]any{"@type": "Artifact", "@id": id, "locator": locator, "at": nowUTC()}
+		doc := map[string]any{"@type": "Artifact", "@id": id, "locator": locator, "at": b.timestamp()}
 		if kind != "" {
 			doc["kind"] = kind
 		}
@@ -269,7 +290,10 @@ func (b *writeBatch) flush(primary map[string]any, author, message string) (stri
 			// caller id: the idempotent SEED rediscovery — the same seed
 			// event re-played against the same database. The winner IS
 			// the caller's own prior write; treat the batch as landed
-			// (every closure below is an upsert or a no-op).
+			// (every closure below is an upsert or a no-op). --at is a
+			// creation-time assertion here: replay NEVER rewrites the
+			// stored timestamp, even when this invocation supplied a
+			// different one.
 			return b.landed([]string{primaryID}, primaryID, author, message)
 		}
 		docs = missing

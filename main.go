@@ -23,16 +23,16 @@ Usage:
   aglog log --kind K --summary S [--detail F|-] [--mentions a,b] [--artifacts p,...]
             [--locator L,...] [--path alias] [--references id,...]
             [--related-to id,...] [--part-of id] [--session id]
-            [--actor name[:type]] (repeatable)
+            [--actor name[:type]] (repeatable) [--at RFC3339]
   aglog artifact add --kind K --locator L [--path alias] [--label L]
-                     [--properties <file|->]
+                     [--properties <file|->] [--at RFC3339]
                                                upsert one external-object
                                                Artifact by locator (prints
                                                its id); no --project/
                                                --session — visibility is
                                                link-derived (log/link)
   aglog know "statement" [--about a,b] [--detail F|-] [--supersedes id] [--in id]
-                     [--references id,...]
+                     [--references id,...] [--at RFC3339]
   aglog link <subject-id> <predicate> <object-id>
   aglog project merge --from <slug> --into <slug> [--dry-run]
                                                  absorb one project into another:
@@ -65,6 +65,13 @@ Usage:
                                                  aglog_query, aglog_log,
                                                  aglog_know, aglog_artifact,
                                                  aglog_link, aglog_session)
+
+Explicit timestamps (--at RFC3339, UTC-normalized to whole seconds):
+  log stamps the Activity and any artifacts it creates; know stamps the
+  Knowledge it creates. For seeded log/know, --at is a CREATION-TIME
+  ASSERTION: replaying the same seed is a first-write-wins no-op and NEVER
+  rewrites the stored at. artifact add --at intentionally replaces at on an
+  existing Artifact upsert; omitting it preserves the stored at.
 
 Env: AGLOG_URL AGLOG_USER AGLOG_KEY AGLOG_ACCOUNT AGLOG_DB
       AGLOG_ADOPT_OWNER (optional, migration 006: adopt tenant-less agents

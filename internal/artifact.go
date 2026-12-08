@@ -18,7 +18,7 @@ import (
 // `aglog link`). No synthetic activity is invented.
 func CmdArtifact(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: aglog artifact add --kind K --locator L [--path alias] [--label L] [--properties <file|->]")
+		return errors.New("usage: aglog artifact add --kind K --locator L [--path alias] [--label L] [--properties <file|->] [--at RFC3339]")
 	}
 	switch args[0] {
 	case "add":
@@ -39,6 +39,7 @@ func CmdArtifactAdd(args []string) error {
 	pathAlias := fs.String("path", "", "alias for --locator")
 	label := fs.String("label", "", "human display label")
 	properties := fs.String("properties", "", "JSON properties file, or - for stdin")
+	at := fs.String("at", "", "explicit RFC3339 timestamp: sets Artifact.at on create and on upsert (default: now on create, preserved on upsert)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -52,7 +53,7 @@ func CmdArtifactAdd(args []string) error {
 	if loc == "" {
 		return errors.New("artifact add requires --locator (or --path)")
 	}
-	id, err := artifactAdd(NewClient(LoadConfig()), loc, *kind, *label, *properties, "aglog")
+	id, err := artifactAddAt(NewClient(LoadConfig()), loc, *kind, *label, *properties, "aglog", *at)
 	if err != nil {
 		return err
 	}
@@ -61,10 +62,21 @@ func CmdArtifactAdd(args []string) error {
 }
 
 // artifactAdd is CmdArtifactAdd's testable core: parse/validate the
-// properties payload, then hand the envelope to the shared upsert core.
-// It writes exactly one Artifact document (no Activity, no
-// project/session edge).
+// properties payload, then upsert. It writes exactly one Artifact document
+// (no Activity, no project/session edge). at is optional raw RFC3339; an
+// explicit timestamp is normalized and asserted on both create and upsert.
 func artifactAdd(c *Client, locator, kind, label, propertiesSpec, author string) (string, error) {
+	return artifactAddAt(c, locator, kind, label, propertiesSpec, author, "")
+}
+
+// artifactAddAt is artifactAdd with an explicit --at value. Validation runs
+// before the properties payload and before any write, so an invalid
+// timestamp cannot leave a partial Artifact behind.
+func artifactAddAt(c *Client, locator, kind, label, propertiesSpec, author, at string) (string, error) {
+	explicitAt, err := parseAt(at)
+	if err != nil {
+		return "", err
+	}
 	var props any
 	hasProps := propertiesSpec != ""
 	if hasProps {
@@ -74,10 +86,7 @@ func artifactAdd(c *Client, locator, kind, label, propertiesSpec, author string)
 		}
 		props = v
 	}
-	return artifactUpsert(c, artifactUpsertInput{
-		Locator: locator, Kind: kind, Label: label,
-		Properties: props, HasProperties: hasProps,
-	}, author)
+	return upsertArtifactAt(c, locator, kind, label, props, hasProps, author, explicitAt)
 }
 
 // artifactUpsertInput is the transport-neutral artifact envelope: the CLI
@@ -121,19 +130,33 @@ func readPropertiesJSON(spec string) (any, error) {
 	return v, nil
 }
 
-// upsertArtifact creates or updates the Artifact at ArtifactID(locator).
-// Existing documents keep their unspecified fields (at, repository, commit,
-// references, part_of); the provided kind/label/properties are applied.
+// upsertArtifact creates or updates the Artifact at ArtifactID(locator)
+// using nowUTC() for a newly created document and preserving a stored at on
+// update. It is the no-explicit-timestamp form of upsertArtifactAt.
+func upsertArtifact(c *Client, locator, kind, label string, props any, hasProps bool, author string) (string, error) {
+	return upsertArtifactAt(c, locator, kind, label, props, hasProps, author, "")
+}
+
+// upsertArtifactAt creates or updates the Artifact at ArtifactID(locator).
+// A non-empty at is an explicit assertion: it sets the created document's
+// timestamp and REPLACES a stored timestamp on upsert. Empty at preserves
+// the previous semantics: nowUTC() on create, stored at untouched on update.
+// Other unspecified fields (repository, commit, references, part_of) are
+// always preserved; the provided kind/label/properties are applied.
 // The upsert is by locator — the id IS the locator hash — so an ARN is a
 // stable id across runs.
-func upsertArtifact(c *Client, locator, kind, label string, props any, hasProps bool, author string) (string, error) {
+func upsertArtifactAt(c *Client, locator, kind, label string, props any, hasProps bool, author, at string) (string, error) {
 	id := ArtifactID(locator)
 	existing, found, err := c.GetOne(id)
 	if err != nil {
 		return "", err
 	}
 	if !found {
-		doc := map[string]any{"@type": "Artifact", "@id": id, "locator": locator, "at": nowUTC()}
+		docAt := at
+		if docAt == "" {
+			docAt = nowUTC()
+		}
+		doc := map[string]any{"@type": "Artifact", "@id": id, "locator": locator, "at": docAt}
 		if kind != "" {
 			doc["kind"] = kind
 		}
@@ -170,6 +193,11 @@ func upsertArtifact(c *Client, locator, kind, label string, props any, hasProps 
 	existing["@type"] = "Artifact"
 	existing["@id"] = id
 	existing["locator"] = locator
+	if at != "" {
+		// Explicit --at is an assertion, not a creation default: replace the
+		// stored timestamp on upsert. Empty leaves the existing at untouched.
+		existing["at"] = at
+	}
 	if kind != "" {
 		existing["kind"] = kind
 	}

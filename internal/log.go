@@ -34,6 +34,7 @@ func CmdLog(args []string) error {
 	repo := fs.String("repo", "", "repository slug — attaches Artifact.repository to every artifact of this entry")
 	outcome := fs.String("outcome", "", "ok|failed|blocked (structured result of this activity)")
 	commit := fs.String("commit", "", "commit hash — pins the repo state as one artifact {path: hash, commit: hash}")
+	at := fs.String("at", "", "explicit RFC3339 timestamp for the Activity and any artifacts created by this write (default: now; seeded replay preserves first at)")
 	// --seed derives the Activity id from the event's IDENTITY (SeedActivityID)
 	// instead of minting a fresh UuidV7: the fixture/acceptance path, where
 	// re-playing the same event against the same database is an idempotent
@@ -64,6 +65,12 @@ func CmdLog(args []string) error {
 	// absent = unset (the optional schema field stays absent).
 	if *outcome != "" && !slices.Contains(activityOutcomes, *outcome) {
 		return fmt.Errorf("unknown outcome %q (allowed: %s)", *outcome, strings.Join(activityOutcomes, ", "))
+	}
+	// --at: validate and normalize BEFORE any write. An invalid timestamp
+	// must leave no Activity or Artifact behind.
+	explicitAt, err := parseAt(*at)
+	if err != nil {
+		return err
 	}
 	// --path is a compatibility alias for --locator (the migration-007
 	// rename); both spellings resolve to the same locator set.
@@ -138,7 +145,7 @@ func CmdLog(args []string) error {
 	// single array POST with the logical message. The per-doc Ensure*
 	// fan-out was 53% of the live DB's commit log (the disk-growth
 	// multiplier); Ensure* remain for genuinely single-document paths.
-	b := newWriteBatch(c)
+	b := newWriteBatchAt(c, explicitAt)
 	// Activity-level attribution (Task 18g): resolve the actors set BEFORE
 	// any collect-write so a bad spec records nothing at all; a name:type
 	// spec that creates an actor rides the same single commit.
@@ -209,7 +216,7 @@ func CmdLog(args []string) error {
 		"@type":    "Activity",
 		"kind":     *kind,
 		"summary":  *summary,
-		"at":       nowUTC(),
+		"at":       b.timestamp(),
 		"session":  sid,
 		"mentions": mentionIDs,  // Set: emitted explicitly (rc3: optional-on-insert; [] beats absent)
 		"produced": artifactIDs, // Set: emitted explicitly (rc3: optional-on-insert; [] beats absent)

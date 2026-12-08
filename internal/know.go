@@ -19,6 +19,7 @@ func CmdKnow(args []string) error {
 	// lesson is about. Validated to exist + be Artifacts before any write,
 	// exactly like `aglog log --references`.
 	references := fs.String("references", "", "comma-separated Artifact ids this knowledge is about (external-object edges; validated to exist)")
+	at := fs.String("at", "", "explicit RFC3339 timestamp for the Knowledge (default: now; seeded replay preserves first at)")
 	// --seed: the identity-derived Knowledge id (SeedKnowledgeID) — the
 	// fixture/acceptance path (log's --seed twin: the same seed twice is
 	// the SAME node).
@@ -36,9 +37,16 @@ func CmdKnow(args []string) error {
 	}
 	rest := fs.Args()
 	if len(rest) != 1 || rest[0] == "" {
-		return errors.New(`usage: aglog know "statement" [--about a,b] [--references id,...]`)
+		return errors.New(`usage: aglog know "statement" [--about a,b] [--references id,...] [--at RFC3339]`)
 	}
 	statement := strings.TrimSpace(rest[0])
+
+	// --at: validate/normalize before any write so an invalid timestamp
+	// cannot leave a Knowledge or its about-concepts behind.
+	explicitAt, err := parseAt(*at)
+	if err != nil {
+		return err
+	}
 
 	st, found, err := ReadState()
 	if err != nil {
@@ -63,7 +71,7 @@ func CmdKnow(args []string) error {
 	// ONE commit per logical event (Task 18h): the about-concepts and the
 	// Knowledge doc land together in a single array POST with the logical
 	// message.
-	b := newWriteBatch(c)
+	b := newWriteBatchAt(c, explicitAt)
 	aboutIDs, err := b.addConcepts(splitCSV(*about))
 	if err != nil {
 		return err
@@ -76,7 +84,7 @@ func CmdKnow(args []string) error {
 	doc := map[string]any{
 		"@type":     "Knowledge",
 		"statement": statement,
-		"at":        nowUTC(),
+		"at":        b.timestamp(),
 		"about":     aboutIDs, // required Set
 	}
 	if detailStr != "" {

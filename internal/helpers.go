@@ -3,13 +3,67 @@ package internal
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// rfc3339AtPattern is the strict RFC3339 input grammar accepted by parseAt.
+// Go's time.Parse is intentionally not the first gate: it accepts comma
+// fractional separators and normalizes out-of-range numeric zone offsets
+// (for example +24:00) instead of rejecting them. Offset hours are limited to
+// 00..23 and minutes to 00..59 here, before time.Parse can normalize them.
+var rfc3339AtPattern = regexp.MustCompile(
+	`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?` +
+		`(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+
+// parseAt validates an optional explicit timestamp and normalizes it to the
+// graph's wire format: UTC, second precision, time.RFC3339. Empty means the
+// flag was not supplied, so callers keep their existing nowUTC() behavior.
+// RFC3339 offsets are accepted and converted to UTC; fractional seconds are
+// accepted but truncated to the wire format's whole-second precision. RFC3339
+// permits lowercase t/z, so those two designators are accepted and normalized
+// to uppercase before parsing; all other syntactic deviations (including
+// comma fractional separators and malformed/out-of-range offsets) are
+// rejected. There is deliberately no future-date restriction
+// (backfill/import may legitimately carry any valid timestamp).
+func parseAt(s string) (string, error) {
+	if s == "" {
+		return "", nil
+	}
+	raw := s
+	s = normalizeRFC3339Designators(s)
+	if !rfc3339AtPattern.MatchString(s) {
+		return "", invalidAtError(raw, errors.New("malformed RFC3339 timestamp or zone offset"))
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return "", invalidAtError(raw, err)
+	}
+	return t.UTC().Format(time.RFC3339), nil
+}
+
+// normalizeRFC3339Designators applies RFC3339's permitted lowercase t/z
+// spellings at their exact syntactic positions only. Any other lowercase or
+// otherwise deviated input is left for the strict grammar to reject.
+func normalizeRFC3339Designators(s string) string {
+	if len(s) > 10 && s[10] == 't' {
+		s = s[:10] + "T" + s[11:]
+	}
+	if strings.HasSuffix(s, "z") {
+		s = s[:len(s)-1] + "Z"
+	}
+	return s
+}
+
+func invalidAtError(s string, err error) error {
+	return fmt.Errorf("invalid --at timestamp %q (want RFC3339, e.g. 2026-12-08T14:03:00Z): %w", s, err)
+}
 
 // Wire-layer parsing utilities (Engineering standards → Encapsulation):
 // str/idOf/typeOf/idList read raw TerminusDB documents and are called ONLY by
