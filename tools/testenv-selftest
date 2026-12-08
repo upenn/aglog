@@ -1,0 +1,1270 @@
+#!/bin/sh
+# Stub-based self-test for tools/testenv. No real containers or network are
+# used: fake podman/curl/lsof implementations live earlier in PATH and keep
+# all state in a temporary directory.
+set -eu
+
+CDPATH=
+export CDPATH
+ROOT_DIR=$(cd -P "$(dirname "$0")/.." && pwd)
+TESTENV="$ROOT_DIR/tools/testenv"
+TEST_IMAGE="terminusdb/terminusdb-server:v12.1.0-rc5"
+export TEST_IMAGE
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/testenv-selftest.XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+FAKE_BIN="$TMP_DIR/bin"
+FAKE_PODMAN_STATE="$TMP_DIR/state"
+FAKE_PODMAN_LOG="$TMP_DIR/podman.log"
+FAKE_CURL_LOG="$TMP_DIR/curl.log"
+FAKE_LSOF_PORTS="$TMP_DIR/lsof.ports"
+export FAKE_PODMAN_STATE FAKE_PODMAN_LOG FAKE_CURL_LOG FAKE_LSOF_PORTS
+mkdir -p "$FAKE_BIN" "$FAKE_PODMAN_STATE"
+: >"$FAKE_PODMAN_LOG"
+: >"$FAKE_CURL_LOG"
+: >"$FAKE_LSOF_PORTS"
+
+cat >"$FAKE_BIN/podman" <<'PODMAN'
+#!/bin/sh
+set -u
+STATE=${FAKE_PODMAN_STATE:?}
+LOG=${FAKE_PODMAN_LOG:?}
+mkdir -p "$STATE"
+{
+  printf 'podman'
+  printf ' %s' "$@"
+  printf '\n'
+} >>"$LOG"
+
+original_args=$*
+cmd=${1:-}
+[ "$#" -eq 0 ] || shift
+
+state_file() { # state_file NAME SUFFIX
+  printf '%s/%s.%s\n' "$STATE" "$1" "$2"
+}
+
+create_state() { # create_state NAME PORT INSTANCE MANAGED IMAGE
+  printf '1\n' >"$(state_file "$1" running)"
+  printf '%s\n' "$2" >"$(state_file "$1" port)"
+  printf '%s\n' "$2" >"$(state_file "$1" published)"
+  printf '%s\n' "$3" >"$(state_file "$1" instance)"
+  printf '%s\n' "$4" >"$(state_file "$1" managed)"
+  printf '%s\n' "$5" >"$(state_file "$1" image)"
+}
+
+read_state() { # read_state NAME SUFFIX
+  _rs_file=$(state_file "$1" "$2")
+  [ -f "$_rs_file" ] || return 1
+  IFS= read -r _rs_value <"$_rs_file" || true
+  printf '%s\n' "$_rs_value"
+}
+
+inspect_container() {
+  _ic_format=
+  _ic_name=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --format)
+        _ic_format=$2
+        shift 2
+        ;;
+      --format=*)
+        _ic_format=${1#*=}
+        shift
+        ;;
+      *)
+        _ic_name=$1
+        shift
+        ;;
+    esac
+  done
+  [ -f "$(state_file "$_ic_name" running)" ] || {
+    echo "fake podman: no container $_ic_name" >&2
+    return 125
+  }
+  case $_ic_format in
+    '{{.State.Running}}')
+      if [ "$(read_state "$_ic_name" running)" = "1" ]; then
+        echo true
+      else
+        echo false
+      fi
+      ;;
+    '{{index .Config.Labels "io.aglog.testenv"}}')
+      read_state "$_ic_name" managed || echo '<no value>'
+      ;;
+    '{{index .Config.Labels "io.aglog.testenv.instance"}}')
+      read_state "$_ic_name" instance || echo '<no value>'
+      ;;
+    '{{index .Config.Labels "io.aglog.testenv.port"}}')
+      read_state "$_ic_name" port || echo '<no value>'
+      ;;
+    '{{range $p, $b := .HostConfig.PortBindings}}{{if eq $p "6363/tcp"}}{{range $i, $v := $b}}{{printf "hp=%s\n" $v.HostPort}}{{end}}{{end}}{{end}}')
+      if [ -f "$(state_file "$_ic_name" bindings)" ]; then
+        while IFS= read -r _hp || [ -n "$_hp" ]; do
+          printf 'hp=%s\n' "$_hp"
+        done <"$(state_file "$_ic_name" bindings)"
+      else
+        _published=$(read_state "$_ic_name" published 2>/dev/null || true)
+        [ -z "$_published" ] || printf 'hp=%s\n' "$_published"
+      fi
+      ;;
+    *)
+      echo "fake podman: unsupported inspect format: $_ic_format" >&2
+      return 64
+      ;;
+  esac
+}
+
+case $cmd in
+  container)
+    sub=${1:-}
+    [ "$#" -eq 0 ] || shift
+    case $sub in
+      exists)
+        [ "$#" -gt 0 ] && [ -f "$(state_file "$1" running)" ]
+        ;;
+      inspect)
+        inspect_container "$@"
+        ;;
+      *)
+        echo "fake podman: unsupported container subcommand $sub" >&2
+        exit 64
+        ;;
+    esac
+    ;;
+  inspect)
+    inspect_container "$@"
+    ;;
+  port)
+    _name=${1:-}
+    _private=${2:-}
+    [ -n "$_name" ] || exit 64
+    [ -f "$(state_file "$_name" running)" ] || {
+      echo "fake podman: no container $_name" >&2
+      exit 125
+    }
+    case $_private in
+      ''|6363) ;;
+      *) exit 0 ;;
+    esac
+    # Real podman only reports live bindings for running containers.
+    [ "$(read_state "$_name" running 2>/dev/null || true)" = "1" ] || exit 0
+    if [ -f "$(state_file "$_name" portmap)" ]; then
+      cat "$(state_file "$_name" portmap)"
+      exit 0
+    fi
+    _published=$(read_state "$_name" published 2>/dev/null || true)
+    [ -z "$_published" ] || printf '6363/tcp -> 127.0.0.1:%s\n' "$_published"
+    ;;
+  start)
+    _name=${1:-}
+    [ -f "$(state_file "$_name" running)" ] || {
+      echo "fake podman: no container $_name" >&2
+      exit 125
+    }
+    printf '1\n' >"$(state_file "$_name" running)"
+    ;;
+  stop)
+    _name=${1:-}
+    [ -f "$(state_file "$_name" running)" ] || {
+      echo "fake podman: no container $_name" >&2
+      exit 125
+    }
+    printf '0\n' >"$(state_file "$_name" running)"
+    ;;
+  rm)
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        -f|--force) shift ;;
+        *) _name=$1; shift ;;
+      esac
+    done
+    [ -n "${_name:-}" ] || exit 64
+    rm -f "$STATE/$_name".*
+    ;;
+  compose)
+    _service=
+    for _last do _service=$_last; done
+    [ "$_service" = "terminusdb-test" ] || {
+      echo "fake podman: unexpected compose service $_service" >&2
+      exit 64
+    }
+    create_state terminusdb-test 6364 default managed "$TEST_IMAGE"
+    printf '%s\n' "$original_args" >"$(state_file terminusdb-test args)"
+    printf '%s\n' \
+      'TERMINUSDB_ADMIN_PASS=root' \
+      'TERMINUSDB_INDEXER_BACKEND=vectorlink' \
+      'TERMINUSDB_STORE=/app/terminusdb/storage' \
+      'VECTORLINK_EMBED_PROVIDER=openai_compatible' \
+      'VECTORLINK_EMBED_URL=http://host.containers.internal:11434' \
+      'VECTORLINK_MODEL=hf.co/nomic-ai/nomic-embed-text-v2-moe-GGUF:Q8_0' \
+      'VECTORLINK_DIM=768' >"$(state_file terminusdb-test env)"
+    ;;
+  run)
+    _name=
+    _port=
+    _instance=
+    _managed=
+    _image=
+    _envs=
+    _volumes=0
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        -d)
+          shift
+          ;;
+        --name)
+          _name=$2
+          shift 2
+          ;;
+        --name=*)
+          _name=${1#*=}
+          shift
+          ;;
+        --restart)
+          shift 2
+          ;;
+        --label)
+          case $2 in
+            io.aglog.testenv=managed) _managed=managed ;;
+            io.aglog.testenv.instance=*) _instance=${2#*=} ;;
+            io.aglog.testenv.port=*) _port=${2#*=} ;;
+          esac
+          shift 2
+          ;;
+        --publish|-p)
+          case $2 in
+            127.0.0.1:*:6363)
+              _host_port=${2%:6363}
+              _port=${_host_port##*:}
+              ;;
+            *)
+              echo "fake podman: publish is not localhost-only: $2" >&2
+              exit 65
+              ;;
+          esac
+          shift 2
+          ;;
+        --env|-e)
+          _envs="${_envs}$2
+"
+          shift 2
+          ;;
+        --volume|-v)
+          _volumes=$((_volumes + 1))
+          shift 2
+          ;;
+        --volume=*)
+          _volumes=$((_volumes + 1))
+          shift
+          ;;
+        *)
+          _image=$1
+          shift
+          ;;
+      esac
+    done
+    [ -n "$_name" ] && [ -n "$_port" ] && [ -n "$_image" ] || {
+      echo "fake podman: incomplete run arguments" >&2
+      exit 64
+    }
+    create_state "$_name" "$_port" "$_instance" "$_managed" "$_image"
+    printf '%s\n' "$original_args" >"$(state_file "$_name" args)"
+    printf '%s' "$_envs" >"$(state_file "$_name" env)"
+    printf '%s\n' "$_volumes" >"$(state_file "$_name" volumes)"
+    ;;
+  ps)
+    _all=0
+    _filter=
+    _format=
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        -a|--all)
+          _all=1
+          shift
+          ;;
+        --filter)
+          _filter=$2
+          shift 2
+          ;;
+        --filter=*)
+          _filter=${1#*=}
+          shift
+          ;;
+        --format)
+          _format=$2
+          shift 2
+          ;;
+        --format=*)
+          _format=${1#*=}
+          shift
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    case $_filter in
+      publish=*)
+        echo "fake podman: publish is an invalid filter" >&2
+        exit 125
+        ;;
+    esac
+    for _file in "$STATE"/*.running; do
+      [ -f "$_file" ] || continue
+      _name=${_file##*/}
+      _name=${_name%.running}
+      if [ "$_all" -ne 1 ] && [ "$(read_state "$_name" running 2>/dev/null || true)" != "1" ]; then
+        continue
+      fi
+      case $_filter in
+        '')
+          ;;
+        label=io.aglog.testenv=managed)
+          [ "$(read_state "$_name" managed 2>/dev/null || true)" = "managed" ] || continue
+          ;;
+        *)
+          continue
+          ;;
+      esac
+      case $_format in
+        *'{{.Names}}'*'{{.Ports}}'*)
+          if [ -f "$(state_file "$_name" ports)" ]; then
+            _ports_line=$(cat "$(state_file "$_name" ports)")
+            printf '%s\t%s\n' "$_name" "$_ports_line"
+          else
+            _published=$(read_state "$_name" published 2>/dev/null || true)
+            if [ -n "$_published" ]; then
+              printf '%s\t127.0.0.1:%s->6363/tcp\n' "$_name" "$_published"
+            else
+              printf '%s\t\n' "$_name"
+            fi
+          fi
+          ;;
+        *)
+          printf '%s\n' "$_name"
+          ;;
+      esac
+    done
+    ;;
+  *)
+    echo "fake podman: unsupported command $cmd" >&2
+    exit 64
+    ;;
+esac
+PODMAN
+
+cat >"$FAKE_BIN/curl" <<'CURL'
+#!/bin/sh
+set -u
+LOG=${FAKE_CURL_LOG:?}
+{
+  printf 'curl'
+  printf ' %s' "$@"
+  printf '\n'
+} >>"$LOG"
+_format=
+_url=
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -w)
+      _format=$2
+      shift 2
+      ;;
+    -o|-m|-u)
+      shift 2
+      ;;
+    -s|-S|-f|-sS)
+      shift
+      ;;
+    http://*|https://*)
+      _url=$1
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+case $_url in
+  */api/info)
+    if [ -n "$_format" ]; then
+      printf '%b' "$_format" | sed 's/%{http_code}/200/g; s/%{time_total}/0.001/g'
+    fi
+    exit 0
+    ;;
+  */api/db/admin)
+    printf '[{"path":"admin/test"}]\n'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+CURL
+
+cat >"$FAKE_BIN/lsof" <<'LSOF'
+#!/bin/sh
+set -u
+PORTS_FILE=${FAKE_LSOF_PORTS:?}
+_port=
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -iTCP:*)
+      _port=${1#-iTCP:}
+      shift
+      ;;
+    -iTCP)
+      shift
+      _port=${1:-}
+      [ "$#" -eq 0 ] || shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+[ -n "$_port" ] || exit 2
+[ -f "$PORTS_FILE" ] || exit 1
+while IFS= read -r _candidate || [ -n "$_candidate" ]; do
+  [ "$_candidate" = "$_port" ] && exit 0
+done <"$PORTS_FILE"
+exit 1
+LSOF
+
+chmod +x "$FAKE_BIN/podman" "$FAKE_BIN/curl" "$FAKE_BIN/lsof"
+PATH="$FAKE_BIN:$PATH"
+export PATH
+unset AGLOG_TEST_INSTANCE AGLOG_TEST_PORT AGLOG_TEST_MAX_INSTANCES
+
+PASS_COUNT=0
+
+fail() {
+  echo "not ok - $*" >&2
+  exit 1
+}
+
+ok() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  echo "ok $PASS_COUNT - $1"
+}
+
+assert_eq() { # assert_eq ACTUAL EXPECTED MESSAGE
+  [ "$1" = "$2" ] || fail "$3 (expected '$2', got '$1')"
+}
+
+assert_contains() { # assert_contains HAYSTACK NEEDLE MESSAGE
+  case $1 in
+    *"$2"*) ;;
+    *) fail "$3 (missing '$2')" ;;
+  esac
+}
+
+assert_not_contains() {
+  case $1 in
+    *"$2"*) fail "$3 (unexpected '$2')" ;;
+    *) ;;
+  esac
+}
+
+assert_file() {
+  [ -f "$1" ] || fail "${2:-expected file $1}"
+}
+
+assert_no_file() {
+  [ ! -e "$1" ] || fail "${2:-unexpected file $1}"
+}
+
+state_value() { # state_value NAME SUFFIX
+  IFS= read -r _sv_value <"$FAKE_PODMAN_STATE/$1.$2" || true
+  printf '%s\n' "$_sv_value"
+}
+
+state_content() { # state_content NAME SUFFIX
+  cat "$FAKE_PODMAN_STATE/$1.$2"
+}
+
+make_managed_container() { # make_managed_container NAME INSTANCE PORT RUNNING
+  printf '%s\n' "$4" >"$FAKE_PODMAN_STATE/$1.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$1.managed"
+  printf '%s\n' "$2" >"$FAKE_PODMAN_STATE/$1.instance"
+  printf '%s\n' "$3" >"$FAKE_PODMAN_STATE/$1.port"
+  printf '%s\n' "$3" >"$FAKE_PODMAN_STATE/$1.published"
+}
+
+reset_state() {
+  rm -rf "$FAKE_PODMAN_STATE"
+  mkdir -p "$FAKE_PODMAN_STATE"
+  : >"$FAKE_PODMAN_LOG"
+  : >"$FAKE_CURL_LOG"
+  : >"$FAKE_LSOF_PORTS"
+}
+
+run_testenv() {
+  "$TESTENV" "$@"
+}
+
+assert_no_live_podman_target() {
+  _ant_log=$(cat "$FAKE_PODMAN_LOG")
+  if printf '%s\n' "$_ant_log" | grep -Eq '(^|[[:space:]])terminusdb([[:space:]]|$)'; then
+    fail "podman log targeted the live container: $_ant_log"
+  fi
+  assert_not_contains "$_ant_log" '127.0.0.1:6363:' 'podman log must not publish live port 6363'
+}
+
+test_default_compatibility() {
+  reset_state
+  _out=$(run_testenv up)
+  assert_contains "$_out" 'test instance: up' 'default up should probe test instance'
+  assert_eq "$(state_value terminusdb-test running)" '1' 'default container should run'
+  assert_eq "$(state_value terminusdb-test port)" '6364' 'default port should stay 6364'
+  assert_eq "$(state_value terminusdb-test image)" "$TEST_IMAGE" 'default image should match compose'
+  _log=$(cat "$FAKE_PODMAN_LOG")
+  assert_contains "$_log" 'podman compose -f docker-compose.yml up -d terminusdb-test' 'default should use the original compose service'
+  _env=$(state_content terminusdb-test env)
+  assert_contains "$_env" 'TERMINUSDB_ADMIN_PASS=root' 'default env should include admin password'
+  assert_contains "$_env" 'TERMINUSDB_INDEXER_BACKEND=vectorlink' 'default env should include indexer'
+  assert_contains "$_env" 'VECTORLINK_EMBED_URL=http://host.containers.internal:11434' 'default env should include embedding endpoint'
+  _out=$(run_testenv down)
+  assert_eq "$(state_value terminusdb-test running)" '0' 'default down should stop container'
+  assert_contains "$_out" 'test instance stopped (storage stays until the container is removed)' 'default down output should remain compatible'
+  reset_state
+  _out=$(run_testenv down)
+  assert_contains "$_out" 'test instance: not running' 'default down should report absent container'
+  assert_contains "$_out" 'test instance stopped (storage stays until the container is removed)' 'default absent down should retain original reminder'
+  assert_no_live_podman_target
+  ok 'default compatibility'
+}
+
+test_default_run() {
+  reset_state
+  _out=$(run_testenv run sh -c 'printf "child=%s\\n" "$AGLOG_URL"')
+  assert_contains "$_out" 'child=http://127.0.0.1:6364' 'default run should export AGLOG_URL=6364'
+  assert_no_live_podman_target
+  ok 'default run AGLOG_URL'
+}
+
+test_named_derivation_and_explicit_ports() {
+  reset_state
+  _out=$(env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance alpha up)
+  assert_contains "$_out" 'test instance alpha: up' 'named up should probe named instance'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-alpha.running" 'named container should carry required prefix'
+  _sum=$(printf '%s' alpha | cksum | awk '{print $1}')
+  _expected=$((20000 + (_sum % 20000)))
+  assert_eq "$(state_value terminusdb-test-alpha port)" "$_expected" 'named port should be deterministic cksum-derived'
+  _args=$(state_value terminusdb-test-alpha args)
+  assert_contains "$_args" "--publish 127.0.0.1:$_expected:6363" 'named port must be localhost-only'
+  assert_contains "$_args" '--name terminusdb-test-alpha' 'named container name should be prefixed'
+  assert_contains "$_args" '--label io.aglog.testenv=managed' 'named container should carry managed label'
+  assert_contains "$_args" '--label io.aglog.testenv.instance=alpha' 'named container should carry instance label'
+  assert_contains "$_args" "--label io.aglog.testenv.port=$_expected" 'named container should record port label'
+  assert_eq "$(state_value terminusdb-test-alpha image)" "$TEST_IMAGE" 'named image should match default test image'
+  assert_eq "$(state_value terminusdb-test-alpha volumes)" '0' 'named storage must be ephemeral (no volume)'
+  _env=$(state_content terminusdb-test-alpha env)
+  assert_contains "$_env" 'TERMINUSDB_STORE=/app/terminusdb/storage' 'named env should match test service store'
+  assert_contains "$_env" 'VECTORLINK_EMBED_PROVIDER=openai_compatible' 'named env should match test service provider'
+  assert_contains "$_env" 'VECTORLINK_MODEL=hf.co/nomic-ai/nomic-embed-text-v2-moe-GGUF:Q8_0' 'named env should match test service model'
+  assert_contains "$_env" 'VECTORLINK_DIM=768' 'named env should match test service dimensions'
+
+  run_testenv --instance alpha down --rm >/dev/null
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance alpha up >/dev/null
+  assert_eq "$(state_value terminusdb-test-alpha port)" "$_expected" 'recreating a name should reproduce its deterministic port'
+
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance beta --port 24567 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-beta port)" '24567' 'explicit --port should be honored'
+  env AGLOG_TEST_MAX_INSTANCES=10 AGLOG_TEST_INSTANCE=delta AGLOG_TEST_PORT=24568 "$TESTENV" up >/dev/null
+  assert_eq "$(state_value terminusdb-test-delta port)" '24568' 'environment instance/port equivalents should work'
+  env AGLOG_TEST_MAX_INSTANCES=10 AGLOG_TEST_INSTANCE=ignored AGLOG_TEST_PORT=24569 "$TESTENV" --instance epsilon --port 24570 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-epsilon port)" '24570' 'CLI instance/port should override environment'
+  assert_no_live_podman_target
+  ok 'named derivation, explicit ports, env equivalents'
+}
+
+test_derived_collision_probe() {
+  reset_state
+  # n68 and n140 have the same cksum % 20000 (37201), so the second
+  # automatic assignment must probe to the next free port.
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance n68 up >/dev/null
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance n140 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-n68 port)" '37201' 'first colliding hash should keep its derived port'
+  assert_eq "$(state_value terminusdb-test-n140 port)" '37202' 'second colliding hash should probe to the next free port'
+  ok 'deterministic collision probing'
+}
+
+test_collision_refusal_and_validation() {
+  reset_state
+  run_testenv --instance alpha --port 24100 up >/dev/null
+  if _out=$(run_testenv --instance beta --port 24100 up 2>&1); then
+    fail 'a second managed instance must not reuse an explicit published port'
+  fi
+  assert_contains "$_out" 'already published by managed test container' 'collision should explain the owning container'
+  assert_contains "$_out" 'choose another --port' 'collision should suggest a fix'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-beta.running" 'colliding instance must not be created'
+
+  if _out=$(run_testenv --instance live --port 6363 up 2>&1); then
+    fail 'live host port 6363 must be refused'
+  fi
+  assert_contains "$_out" '6363 is reserved for the live TerminusDB' 'live port refusal should be clear'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-live.running" 'live-port instance must not be created'
+
+  if _out=$(run_testenv --instance bad --port 70000 up 2>&1); then
+    fail 'out-of-range port must be refused'
+  fi
+  assert_contains "$_out" 'invalid port' 'out-of-range port should be reported'
+  if _out=$(run_testenv --instance bad --port 1023 up 2>&1); then
+    fail 'privileged port must be refused'
+  fi
+  assert_contains "$_out" 'invalid port' 'privileged port should be reported'
+
+  if _out=$(run_testenv --instance Bad up 2>&1); then
+    fail 'invalid instance name must be refused'
+  fi
+  assert_contains "$_out" 'invalid instance' 'invalid instance should be reported'
+  if _out=$(run_testenv --instance '' up 2>&1); then
+    fail 'empty explicit instance name must be refused'
+  fi
+  assert_contains "$_out" 'non-empty NAME' 'empty instance should be reported'
+  if _out=$(run_testenv --instance ../live up 2>&1); then
+    fail 'path-like instance name must be refused'
+  fi
+  assert_contains "$_out" 'invalid instance' 'path-like instance should be reported'
+  if _out=$(run_testenv --port 24500 up 2>&1); then
+    fail 'a non-default port without an instance must be refused'
+  fi
+  assert_contains "$_out" '--port without --instance' 'port-without-instance should be reported'
+
+  reset_state
+  run_testenv --instance squatter --port 6364 up >/dev/null
+  if _out=$(run_testenv up 2>&1); then
+    fail 'default must not start on a port owned by another managed test container'
+  fi
+  assert_contains "$_out" 'already published by managed test container' 'default collision should be refused'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test.running" 'default must not be created on a conflicting port'
+  assert_no_live_podman_target
+  ok 'collision refusal and port/name validation'
+}
+
+test_cap_enforcement() {
+  reset_state
+  run_testenv --instance one --port 24201 up >/dev/null
+  run_testenv --instance two --port 24202 up >/dev/null
+  run_testenv --instance three --port 24203 up >/dev/null
+  if _out=$(run_testenv --instance four --port 24204 up 2>&1); then
+    fail 'fourth running instance must exceed the default cap of 3'
+  fi
+  assert_contains "$_out" 'cap 3' 'cap refusal should state the cap'
+  assert_contains "$_out" 'AGLOG_TEST_MAX_INSTANCES' 'cap refusal should explain the override'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-four.running" 'over-cap instance must not be created'
+
+  run_testenv --instance one up >/dev/null
+  env AGLOG_TEST_MAX_INSTANCES=4 "$TESTENV" --instance four --port 24204 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-four running)" '1' 'AGLOG_TEST_MAX_INSTANCES should override the cap'
+  assert_no_live_podman_target
+  ok 'soft pool cap and override'
+}
+
+test_named_run_url() {
+  reset_state
+  _out=$(run_testenv --instance alpha --port 24321 run sh -c 'printf "url=%s\\n" "$AGLOG_URL"')
+  assert_contains "$_out" 'url=http://127.0.0.1:24321' 'named run should export selected instance URL'
+  assert_no_live_podman_target
+  ok 'named run AGLOG_URL'
+}
+
+test_status_and_cleanup() {
+  reset_state
+  run_testenv up >/dev/null
+  run_testenv --instance alpha --port 24401 up >/dev/null
+  run_testenv --instance beta --port 24402 up >/dev/null
+  _out=$(run_testenv status)
+  assert_contains "$_out" 'live  (6363): HTTP 200' 'status should include live health'
+  assert_contains "$_out" 'test  (6364): HTTP 200' 'status should include default test health'
+  assert_contains "$_out" 'test-alpha (24401): HTTP 200' 'status should include first named instance'
+  assert_contains "$_out" 'test-beta (24402): HTTP 200' 'status should include second named instance'
+  assert_contains "$_out" 'test-alpha DBs:  admin/test' 'status should inventory named DBs'
+
+  run_testenv --instance alpha down >/dev/null
+  _out=$(run_testenv status)
+  assert_contains "$_out" 'test-alpha (24401):' 'status should still list a stopped managed instance'
+  _out=$(run_testenv prune)
+  assert_contains "$_out" 'removed stopped test container terminusdb-test-alpha' 'prune should remove stopped named container'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-alpha.running" 'pruned named container should be gone'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-beta.running" 'prune must keep running named containers'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test.running" 'prune must keep the default test container'
+
+  run_testenv --instance beta down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-beta.running" 'down --rm should remove selected named container'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test.running" 'down --rm on a named instance must not touch default'
+
+  # A pre-label orphan under the reserved test prefix remains cleanable.
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test-orphan.running"
+  printf '24600\n' >"$FAKE_PODMAN_STATE/terminusdb-test-orphan.published"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-orphan.instance"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-orphan.managed"
+  run_testenv --instance orphan down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-orphan.running" 'down --rm should clean a pre-label test-prefixed orphan'
+  assert_no_live_podman_target
+  ok 'status, prune, and down --rm'
+}
+
+test_live_name_never_targeted() {
+  reset_state
+  run_testenv --instance terminusdb up >/dev/null
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-terminusdb.running" 'safe instance name should still get the test prefix'
+  _out=$(run_testenv --instance terminusdb down)
+  assert_contains "$_out" 'test instance terminusdb stopped' 'named down should only stop its own container'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb.running" 'testenv must never create the live container name'
+  assert_no_live_podman_target
+  ok 'live names are never targeted'
+}
+
+assert_unsafe_existing_port() { # assert_unsafe_existing_port INSTANCE PORT EXPECTED
+  reset_state
+  _aup_name="terminusdb-test-$1"
+  _aup_marker="$TMP_DIR/child-$1"
+  rm -f "$_aup_marker"
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_aup_name.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$_aup_name.managed"
+  printf '%s\n' "$1" >"$FAKE_PODMAN_STATE/$_aup_name.instance"
+  if [ "$2" != "__MISSING__" ]; then
+    printf '%s\n' "$2" >"$FAKE_PODMAN_STATE/$_aup_name.port"
+    printf '%s\n' "$2" >"$FAKE_PODMAN_STATE/$_aup_name.published"
+  fi
+  if _out=$(run_testenv --instance "$1" run sh -c 'printf "%s\\n" "${AGLOG_URL:-unset}" >"$1"' sh "$_aup_marker" 2>&1); then
+    fail "existing named container with port '$2' must not be used"
+  fi
+  assert_contains "$_out" "$3" 'unsafe existing port should be explained'
+  assert_no_file "$_aup_marker" 'run must not execute the child command for an unsafe existing port'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:6363' 'unsafe existing port must not probe the live URL'
+}
+
+test_unsafe_existing_ports_refused() {
+  assert_unsafe_existing_port badnum abc 'invalid published port'
+  assert_unsafe_existing_port badrange 70000 'invalid published port'
+  assert_unsafe_existing_port liveport 6363 'live port 6363'
+  assert_unsafe_existing_port noport __MISSING__ 'no discoverable published port'
+  ok 'existing named container ports are validated before use'
+}
+
+test_orphan_live_port_regression() {
+  reset_state
+  _olp_name=terminusdb-test-evil
+  _olp_marker="$TMP_DIR/orphan-live-child"
+  rm -f "$_olp_marker"
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_olp_name.running"
+  printf '6363\n' >"$FAKE_PODMAN_STATE/$_olp_name.published"
+  : >"$FAKE_PODMAN_STATE/$_olp_name.instance"
+  : >"$FAKE_PODMAN_STATE/$_olp_name.managed"
+
+  if _out=$(run_testenv --instance evil run sh -c 'printf "%s\\n" "${AGLOG_URL:-unset}" >"$1"' sh "$_olp_marker" 2>&1); then
+    fail 'an orphan published on live port 6363 must not be run'
+  fi
+  assert_contains "$_out" 'live port 6363' 'orphan refusal should identify the live port'
+  assert_no_file "$_olp_marker" 'orphan run must not execute the child command'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:6363' 'orphan run must never curl the live URL'
+
+  _out=$(run_testenv status 2>"$TMP_DIR/orphan-status.err")
+  assert_not_contains "$_out" 'test-evil (6363)' 'status must not present an unsafe orphan as a test target'
+  assert_contains "$(cat "$TMP_DIR/orphan-status.err")" 'live port 6363' 'status should warn about the excluded live-port orphan'
+
+  run_testenv --instance evil down >/dev/null
+  assert_eq "$(state_value "$_olp_name" running)" '0' 'down must still stop an unsafe orphan'
+  run_testenv --instance evil down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/$_olp_name.running" 'down --rm must still remove an unsafe orphan'
+
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test-doomed.running"
+  printf '6363\n' >"$FAKE_PODMAN_STATE/terminusdb-test-doomed.published"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-doomed.instance"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-doomed.managed"
+  _out=$(run_testenv prune)
+  assert_contains "$_out" 'removed stopped test container terminusdb-test-doomed' 'prune must still remove an unsafe stopped orphan'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-doomed.running" 'pruned unsafe orphan should be gone'
+  assert_no_live_podman_target
+  ok 'orphan on 6363 is refused by run and excluded from status but remains cleanable'
+}
+
+test_non_test_container_exclusion() {
+  reset_state
+  # Labels alone must not make the live container a testenv target.
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/terminusdb.managed"
+  printf '6363\n' >"$FAKE_PODMAN_STATE/terminusdb.published"
+  : >"$FAKE_PODMAN_STATE/terminusdb.instance"
+
+  _out=$(run_testenv status 2>"$TMP_DIR/non-test-status.err")
+  assert_not_contains "$_out" 'test-terminusdb' 'status must not list the non-test live container as a managed instance'
+  _out=$(run_testenv prune)
+  assert_contains "$_out" 'no stopped managed test containers to remove' 'prune must ignore the non-test live container'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb.running" 'prune must not remove the non-test live container'
+  assert_no_live_podman_target
+  ok 'non-test terminusdb container is excluded from status and prune'
+}
+
+test_external_port_collisions() {
+  reset_state
+  # n68 derives 37201; a host listener must push it to the next port.
+  printf '37201\n' >"$FAKE_LSOF_PORTS"
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance n68 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-n68 port)" '37202' 'derived port should probe past a host listener'
+
+  reset_state
+  printf '1\n' >"$FAKE_PODMAN_STATE/terminusdb.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/terminusdb.managed"
+  printf '37201\n' >"$FAKE_PODMAN_STATE/terminusdb.published"
+  : >"$FAKE_PODMAN_STATE/terminusdb.instance"
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance n68 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-n68 port)" '37202' 'derived port should probe past any container publishing the candidate'
+
+  reset_state
+  printf '24555\n' >"$FAKE_LSOF_PORTS"
+  if _out=$(run_testenv --instance hostling --port 24555 up 2>&1); then
+    fail 'an explicit port with a host listener must be refused'
+  fi
+  assert_contains "$_out" 'host listener' 'explicit host collision should be clear'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-hostling.running" 'host-colliding explicit instance must not be created'
+
+  reset_state
+  printf '1\n' >"$FAKE_PODMAN_STATE/terminusdb.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/terminusdb.managed"
+  printf '24556\n' >"$FAKE_PODMAN_STATE/terminusdb.published"
+  : >"$FAKE_PODMAN_STATE/terminusdb.instance"
+  if _out=$(run_testenv --instance other --port 24556 up 2>&1); then
+    fail 'an explicit port published by a non-test container must be refused'
+  fi
+  assert_contains "$_out" "already published by container 'terminusdb'" 'explicit container collision should name the publisher'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-other.running" 'container-colliding explicit instance must not be created'
+  assert_no_live_podman_target
+  ok 'derived and explicit ports account for host listeners and non-test publishers'
+}
+
+test_default_inclusive_cap() {
+  reset_state
+  run_testenv up >/dev/null
+  run_testenv --instance one --port 24201 up >/dev/null
+  run_testenv --instance two --port 24202 up >/dev/null
+  if _out=$(run_testenv --instance three --port 24203 up 2>&1); then
+    fail 'default plus two named instances must fill the default cap of 3'
+  fi
+  assert_contains "$_out" '3 managed test instances are already running' 'default instance should count toward the cap'
+  assert_contains "$_out" 'cap 3' 'default-inclusive cap refusal should state the cap'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-three.running" 'over-cap named instance must not be created'
+  assert_no_live_podman_target
+  ok 'default instance counts toward the soft cap'
+}
+
+test_portless_status_and_cap() {
+  reset_state
+  _pls_name=terminusdb-test-portless
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_pls_name.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$_pls_name.managed"
+  printf 'portless\n' >"$FAKE_PODMAN_STATE/$_pls_name.instance"
+
+  _out=$(run_testenv status 2>"$TMP_DIR/portless-status.err")
+  assert_contains "$_out" 'test-portless (no published port)' 'status should include a portless managed named container'
+  assert_contains "$_out" 'test-portless DBs:  (no published port)' 'status should use a placeholder DB inventory for a portless container'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" 'http://127.0.0.1:/api/' 'status must not probe an empty port'
+
+  if _out=$(env AGLOG_TEST_MAX_INSTANCES=1 "$TESTENV" --instance another --port 24444 up 2>&1); then
+    fail 'a running portless managed container must count toward the cap'
+  fi
+  assert_contains "$_out" '1 managed test instances are already running' 'portless cap accounting should match status visibility'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-another.running" 'over-cap instance must not be created'
+
+  run_testenv --instance portless down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/$_pls_name.running" 'down --rm should remove a portless managed container'
+  assert_no_live_podman_target
+  ok 'portless managed containers are visible in status and count toward the cap'
+}
+
+test_label_without_publisher_refused() {
+  reset_state
+  _lnp_name=terminusdb-test-nopub
+  _lnp_marker="$TMP_DIR/no-publisher-child"
+  rm -f "$_lnp_marker"
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_lnp_name.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$_lnp_name.managed"
+  printf 'nopub\n' >"$FAKE_PODMAN_STATE/$_lnp_name.instance"
+  printf '24610\n' >"$FAKE_PODMAN_STATE/$_lnp_name.port"
+
+  if _out=$(run_testenv --instance nopub run sh -c 'printf "%s\\n" "${AGLOG_URL:-unset}" >"$1"' sh "$_lnp_marker" 2>&1); then
+    fail 'a safe label without an actual publisher must not be used'
+  fi
+  assert_contains "$_out" 'no published port' 'missing publisher should be explained'
+  assert_no_file "$_lnp_marker" 'run must not execute the child without an actual publisher'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:24610' 'missing publisher must not be probed'
+
+  _out=$(run_testenv status 2>"$TMP_DIR/no-publisher-status.err")
+  assert_not_contains "$_out" 'test-nopub (24610)' 'status must not present a label-only port as a target'
+  assert_contains "$(cat "$TMP_DIR/no-publisher-status.err")" 'no published port' 'status should warn about the missing publisher'
+  assert_contains "$(cat "$TMP_DIR/no-publisher-status.err")" 'down --rm' 'status warning should include cleanup'
+
+  run_testenv --instance nopub down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/$_lnp_name.running" 'label-only container should remain cleanable'
+  assert_no_live_podman_target
+  ok 'safe label with no publisher is refused and excluded from status'
+}
+
+test_label_safe_actual_live_port_refused() {
+  reset_state
+  _lsl_name=terminusdb-test-actuallive
+  _lsl_marker="$TMP_DIR/actual-live-child"
+  rm -f "$_lsl_marker"
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_lsl_name.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$_lsl_name.managed"
+  printf 'actuallive\n' >"$FAKE_PODMAN_STATE/$_lsl_name.instance"
+  printf '24611\n' >"$FAKE_PODMAN_STATE/$_lsl_name.port"
+  printf '6363\n' >"$FAKE_PODMAN_STATE/$_lsl_name.published"
+
+  if _out=$(run_testenv --instance actuallive run sh -c 'printf "%s\\n" "${AGLOG_URL:-unset}" >"$1"' sh "$_lsl_marker" 2>&1); then
+    fail 'a safe label must not hide an actual live-port publisher'
+  fi
+  assert_contains "$_out" 'live port 6363' 'actual live port should be identified'
+  assert_no_file "$_lsl_marker" 'actual live-port container must not run the child'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:6363' 'actual live-port container must not be probed'
+
+  _out=$(run_testenv status 2>"$TMP_DIR/actual-live-status.err")
+  assert_not_contains "$_out" 'test-actuallive (6363)' 'status must not present actual 6363 as a test target'
+  assert_contains "$(cat "$TMP_DIR/actual-live-status.err")" 'live port 6363' 'status should warn about the actual live port'
+
+  run_testenv --instance actuallive down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/$_lsl_name.running" 'actual live-port container should remain cleanable'
+  assert_no_live_podman_target
+  ok 'safe label with actual 6363 publisher is refused and excluded from status'
+}
+
+test_label_mismatch_refused() {
+  reset_state
+  _lmm_name=terminusdb-test-mismatch
+  _lmm_marker="$TMP_DIR/mismatch-child"
+  rm -f "$_lmm_marker"
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_lmm_name.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/$_lmm_name.managed"
+  printf 'mismatch\n' >"$FAKE_PODMAN_STATE/$_lmm_name.instance"
+  printf '24612\n' >"$FAKE_PODMAN_STATE/$_lmm_name.port"
+  printf '24613\n' >"$FAKE_PODMAN_STATE/$_lmm_name.published"
+
+  if _out=$(run_testenv --instance mismatch run sh -c 'printf "%s\\n" "${AGLOG_URL:-unset}" >"$1"' sh "$_lmm_marker" 2>&1); then
+    fail 'a label that disagrees with the actual publisher must be refused'
+  fi
+  assert_contains "$_out" 'mismatch' 'mismatch should be explained'
+  assert_contains "$_out" '24612' 'mismatch should name the label port'
+  assert_contains "$_out" '24613' 'mismatch should name the actual port'
+  assert_no_file "$_lmm_marker" 'mismatched container must not run the child'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:24613' 'mismatched container must not be probed'
+
+  _out=$(run_testenv status 2>"$TMP_DIR/mismatch-status.err")
+  assert_not_contains "$_out" 'test-mismatch (24613)' 'status must not present a mismatched publisher as a target'
+  assert_contains "$(cat "$TMP_DIR/mismatch-status.err")" 'mismatch' 'status should warn about the mismatch'
+
+  run_testenv --instance mismatch down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/$_lmm_name.running" 'mismatched container should remain cleanable'
+  assert_no_live_podman_target
+  ok 'label/actual port mismatch is refused and excluded from status'
+}
+
+test_orphan_ipv6_publisher() {
+  reset_state
+  _oip_name=terminusdb-test-ipv6
+  printf '1\n' >"$FAKE_PODMAN_STATE/$_oip_name.running"
+  : >"$FAKE_PODMAN_STATE/$_oip_name.instance"
+  : >"$FAKE_PODMAN_STATE/$_oip_name.managed"
+  printf '6363/tcp -> :::24614\n' >"$FAKE_PODMAN_STATE/$_oip_name.portmap"
+
+  _out=$(run_testenv --instance ipv6 up)
+  assert_contains "$_out" 'test instance ipv6: up' 'orphan with an IPv6 publisher should be usable'
+  assert_contains "$(cat "$FAKE_CURL_LOG")" 'http://127.0.0.1:24614/api/info' 'IPv6 publisher host port should be parsed'
+  _out=$(run_testenv status)
+  assert_contains "$_out" 'test-ipv6 (24614): HTTP 200' 'status should show the parsed IPv6 publisher port'
+  run_testenv --instance ipv6 down --rm >/dev/null
+  assert_no_live_podman_target
+  ok 'orphan IPv6 publisher port is parsed and validated'
+}
+
+test_restart_stopped_instance() {
+  reset_state
+  run_testenv --instance alpha --port 24615 up >/dev/null
+  run_testenv --instance alpha down >/dev/null
+  assert_eq "$(state_value terminusdb-test-alpha running)" '0' 'down should stop the named container'
+  _out=$(run_testenv --instance alpha up)
+  assert_contains "$_out" 'test instance alpha: up' 'up should restart a stopped named container'
+  assert_eq "$(state_value terminusdb-test-alpha running)" '1' 'restarted named container should run'
+  assert_eq "$(state_value terminusdb-test-alpha port)" '24615' 'restart should keep the configured port'
+  assert_no_live_podman_target
+  ok 'stopped named instance restarts with its configured port'
+}
+
+test_multiple_binding_validation() {
+  # Running container, safe mapping first and host 6363 second.
+  reset_state
+  make_managed_container terminusdb-test-multi multi 24614 1
+  printf '6363/tcp -> 127.0.0.1:24614\n6363/tcp -> 127.0.0.1:6363\n' >"$FAKE_PODMAN_STATE/terminusdb-test-multi.portmap"
+  if _out=$(run_testenv --instance multi up 2>&1); then
+    fail 'a safe first mapping must not hide a second host-6363 mapping'
+  fi
+  assert_contains "$_out" 'live port 6363' 'running safe-first/6363-second must be refused'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:24614' 'refused multi-mapping container must not be probed'
+  _out=$(run_testenv status 2>"$TMP_DIR/multi-status.err")
+  assert_not_contains "$_out" 'test-multi (24614)' 'status must not present a multi-mapping live-port container as a target'
+  assert_contains "$(cat "$TMP_DIR/multi-status.err")" 'live port 6363' 'status should warn about the second live-port mapping'
+  run_testenv --instance multi down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-multi.running" 'multi-mapping container must remain cleanable'
+
+  # Stopped container, same safe-first/6363-second configured bindings.
+  reset_state
+  make_managed_container terminusdb-test-stopmulti stopmulti 24614 0
+  printf '24614\n6363\n' >"$FAKE_PODMAN_STATE/terminusdb-test-stopmulti.bindings"
+  if _out=$(run_testenv --instance stopmulti up 2>&1); then
+    fail 'a stopped container with a second host-6363 binding must not start'
+  fi
+  assert_contains "$_out" 'live port 6363' 'stopped safe-first/6363-second must be refused from inspect bindings'
+  assert_eq "$(state_value terminusdb-test-stopmulti running)" '0' 'refused stopped multi-mapping container must stay stopped'
+  run_testenv --instance stopmulti down --rm >/dev/null
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-stopmulti.running" 'stopped multi-mapping container must remain cleanable'
+
+  # Running container, safe mapping first and malformed mapping second.
+  reset_state
+  make_managed_container terminusdb-test-badsecond badsecond 24614 1
+  printf '6363/tcp -> 127.0.0.1:24614\n6363/tcp -> 127.0.0.1:notaport\n' >"$FAKE_PODMAN_STATE/terminusdb-test-badsecond.portmap"
+  if _out=$(run_testenv --instance badsecond up 2>&1); then
+    fail 'a safe first mapping must not hide a malformed second mapping'
+  fi
+  assert_contains "$_out" 'invalid published port' 'running safe-first/malformed-second must be refused'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:24614' 'malformed multi-mapping container must not be probed'
+
+  # Stopped container, same malformed second configured binding.
+  reset_state
+  make_managed_container terminusdb-test-stopbad stopbad 24614 0
+  printf '24614\nnotaport\n' >"$FAKE_PODMAN_STATE/terminusdb-test-stopbad.bindings"
+  if _out=$(run_testenv --instance stopbad up 2>&1); then
+    fail 'a stopped container with a malformed second binding must not start'
+  fi
+  assert_contains "$_out" 'invalid published port' 'stopped safe-first/malformed-second must be refused from inspect bindings'
+  assert_eq "$(state_value terminusdb-test-stopbad running)" '0' 'refused stopped malformed container must stay stopped'
+
+  # Multiple distinct safe ports are ambiguous, running or stopped.
+  reset_state
+  make_managed_container terminusdb-test-ambig ambig 24614 1
+  printf '6363/tcp -> 127.0.0.1:24614\n6363/tcp -> [::1]:24615\n' >"$FAKE_PODMAN_STATE/terminusdb-test-ambig.portmap"
+  if _out=$(run_testenv --instance ambig up 2>&1); then
+    fail 'multiple distinct safe published ports must be refused as ambiguous'
+  fi
+  assert_contains "$_out" 'ambiguous published ports' 'running ambiguous mappings should be explained'
+  assert_contains "$_out" '24614' 'ambiguity should name the first port'
+  assert_contains "$_out" '24615' 'ambiguity should name the second port'
+
+  reset_state
+  make_managed_container terminusdb-test-stopambig stopambig 24614 0
+  printf '24614\n24615\n' >"$FAKE_PODMAN_STATE/terminusdb-test-stopambig.bindings"
+  if _out=$(run_testenv --instance stopambig up 2>&1); then
+    fail 'stopped ambiguous bindings must be refused'
+  fi
+  assert_contains "$_out" 'ambiguous published ports' 'stopped ambiguous bindings should be explained'
+
+  # Repeated bindings of the same safe port (IPv4/IPv6) are not ambiguous.
+  reset_state
+  make_managed_container terminusdb-test-repeat repeat 24614 1
+  printf '6363/tcp -> 127.0.0.1:24614\n6363/tcp -> :::24614\n' >"$FAKE_PODMAN_STATE/terminusdb-test-repeat.portmap"
+  _out=$(run_testenv --instance repeat up)
+  assert_contains "$_out" 'test instance repeat: up' 'repeated same-port IPv4/IPv6 mappings should be usable'
+  run_testenv --instance repeat down >/dev/null
+  printf '24614\n24614\n' >"$FAKE_PODMAN_STATE/terminusdb-test-repeat.bindings"
+  _out=$(run_testenv --instance repeat up)
+  assert_contains "$_out" 'test instance repeat: up' 'repeated same-port stopped bindings should be usable'
+  run_testenv --instance repeat down --rm >/dev/null
+  assert_no_live_podman_target
+  ok 'all published bindings are validated for running and stopped containers'
+}
+
+test_non_managed_prefix_exclusion() {
+  reset_state
+  # Explicitly non-managed containers under the reserved prefix.
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test-intruder.running"
+  printf 'not-managed\n' >"$FAKE_PODMAN_STATE/terminusdb-test-intruder.managed"
+  printf 'intruder\n' >"$FAKE_PODMAN_STATE/terminusdb-test-intruder.instance"
+  printf '24620\n' >"$FAKE_PODMAN_STATE/terminusdb-test-intruder.port"
+  printf '24620\n' >"$FAKE_PODMAN_STATE/terminusdb-test-intruder.published"
+  printf '1\n' >"$FAKE_PODMAN_STATE/terminusdb-test-squatter.running"
+  printf 'not-managed\n' >"$FAKE_PODMAN_STATE/terminusdb-test-squatter.managed"
+  printf 'squatter\n' >"$FAKE_PODMAN_STATE/terminusdb-test-squatter.instance"
+  printf '24621\n' >"$FAKE_PODMAN_STATE/terminusdb-test-squatter.port"
+  printf '24621\n' >"$FAKE_PODMAN_STATE/terminusdb-test-squatter.published"
+  # Managed label with instance metadata that does not match its name.
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.managed"
+  printf 'someoneelse\n' >"$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.instance"
+  printf '24624\n' >"$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.port"
+  printf '24624\n' >"$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.published"
+
+  _out=$(run_testenv status 2>"$TMP_DIR/non-managed-status.err")
+  assert_not_contains "$_out" 'test-intruder' 'status must exclude an explicitly non-managed prefix container'
+  assert_not_contains "$_out" 'test-squatter' 'status must exclude a running non-managed prefix container'
+  assert_not_contains "$_out" 'test-mismatchmeta' 'status must exclude inconsistent instance metadata'
+  _log=$(cat "$FAKE_CURL_LOG")
+  assert_not_contains "$_log" '127.0.0.1:24620' 'status must not probe a non-managed prefix container'
+  assert_not_contains "$_log" '127.0.0.1:24621' 'status must not probe a running non-managed prefix container'
+  assert_not_contains "$_log" '127.0.0.1:24624' 'status must not probe inconsistent instance metadata'
+
+  # The running non-managed container must not count toward the cap.
+  env AGLOG_TEST_MAX_INSTANCES=1 "$TESTENV" --instance fresh --port 24622 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-fresh running)" '1' 'non-managed prefix containers must not consume the cap'
+  run_testenv --instance fresh down --rm >/dev/null
+
+  # Prune ignores non-managed/inconsistent containers but still removes a
+  # genuinely unlabeled pre-label orphan.
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test-orphanx.running"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-orphanx.managed"
+  : >"$FAKE_PODMAN_STATE/terminusdb-test-orphanx.instance"
+  printf '24623\n' >"$FAKE_PODMAN_STATE/terminusdb-test-orphanx.published"
+  _out=$(run_testenv prune)
+  assert_contains "$_out" 'removed stopped test container terminusdb-test-orphanx' 'prune must still remove genuine orphans'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-orphanx.running" 'genuine orphan should be removed'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-intruder.running" 'prune must not remove an explicitly non-managed container'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-mismatchmeta.running" 'prune must not remove inconsistent instance metadata'
+
+  # The all-container publisher check still protects the port, but the
+  # owner is not classified as a managed test container.
+  if _out=$(run_testenv --instance other --port 24620 up 2>&1); then
+    fail 'a non-managed container publishing the port must still block a bind'
+  fi
+  assert_contains "$_out" "already published by container 'terminusdb-test-intruder'" 'non-managed publisher should be a generic container collision'
+  assert_not_contains "$_out" 'managed test container' 'non-managed publisher must not be reported as managed'
+
+  if _out=$(run_testenv --instance intruder up 2>&1); then
+    fail 'up must refuse to adopt an explicitly non-managed prefix container'
+  fi
+  assert_contains "$_out" 'not managed by testenv' 'up refusal should explain ownership'
+
+  # The same consistent-metadata rule applies to the default name.
+  reset_state
+  printf '0\n' >"$FAKE_PODMAN_STATE/terminusdb-test.running"
+  printf 'managed\n' >"$FAKE_PODMAN_STATE/terminusdb-test.managed"
+  printf 'not-default\n' >"$FAKE_PODMAN_STATE/terminusdb-test.instance"
+  printf '6364\n' >"$FAKE_PODMAN_STATE/terminusdb-test.port"
+  printf '6364\n' >"$FAKE_PODMAN_STATE/terminusdb-test.published"
+  _out=$(run_testenv status 2>"$TMP_DIR/non-managed-default.err")
+  assert_not_contains "$_out" 'test  (6364): HTTP' 'status must exclude an inconsistent default container'
+  assert_not_contains "$(cat "$FAKE_CURL_LOG")" '127.0.0.1:6364/api/info' 'status must not probe an inconsistent default container'
+  if _out=$(run_testenv up 2>&1); then
+    fail 'default up must refuse an inconsistent default container'
+  fi
+  assert_contains "$_out" 'not managed by testenv' 'default refusal should explain ownership'
+  _out=$(run_testenv prune)
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test.running" 'prune must not remove an inconsistent default container'
+  assert_no_live_podman_target
+  ok 'non-managed and inconsistent prefix containers are excluded globally'
+}
+
+test_status_probes_only_running_managed() {
+  reset_state
+  run_testenv up >/dev/null
+  run_testenv --instance alpha --port 24401 up >/dev/null
+  run_testenv --instance beta --port 24402 up >/dev/null
+  run_testenv --instance beta down >/dev/null
+  : >"$FAKE_CURL_LOG"
+  _out=$(run_testenv status)
+  _log=$(cat "$FAKE_CURL_LOG")
+  assert_contains "$_log" 'http://127.0.0.1:6363/api/info' 'status should still probe live health'
+  assert_contains "$_log" 'http://127.0.0.1:6364/api/info' 'status should probe the running default test instance'
+  assert_contains "$_log" 'http://127.0.0.1:24401/api/info' 'status should probe a running named instance'
+  assert_not_contains "$_log" 'http://127.0.0.1:24402/api/info' 'status must not probe a stopped named instance'
+  assert_not_contains "$_log" 'http://127.0.0.1:24402/api/db/admin' 'status must not inventory a stopped named instance'
+  assert_contains "$_out" 'test-beta (24402): down' 'status should report a stopped named instance without HTTP'
+  assert_contains "$_out" 'test-beta DBs:  (not running)' 'stopped named DB inventory should be a placeholder'
+
+  run_testenv down >/dev/null
+  : >"$FAKE_CURL_LOG"
+  _out=$(run_testenv status)
+  _log=$(cat "$FAKE_CURL_LOG")
+  assert_not_contains "$_log" 'http://127.0.0.1:6364/api/info' 'status must not probe a stopped default instance'
+  assert_not_contains "$_log" 'http://127.0.0.1:6364/api/db/admin' 'status must not inventory a stopped default instance'
+  assert_contains "$_out" 'test  (6364): down' 'status should report a stopped default without HTTP'
+
+  reset_state
+  _out=$(run_testenv status)
+  _log=$(cat "$FAKE_CURL_LOG")
+  assert_not_contains "$_log" 'http://127.0.0.1:6364' 'status must not probe the default port when the container is absent'
+  assert_contains "$_out" 'test  (6364): down' 'status should report an absent default without HTTP'
+  assert_no_live_podman_target
+  ok 'status only HTTP-probes running managed containers'
+}
+
+test_published_port_ranges() {
+  reset_state
+  printf '1\n' >"$FAKE_PODMAN_STATE/rangepub.running"
+  : >"$FAKE_PODMAN_STATE/rangepub.managed"
+  : >"$FAKE_PODMAN_STATE/rangepub.instance"
+  printf '127.0.0.1:24614-24616->6363-6365/tcp\n' >"$FAKE_PODMAN_STATE/rangepub.ports"
+  for _rp_port in 24614 24615 24616; do
+    if _out=$(run_testenv --instance range --port "$_rp_port" up 2>&1); then
+      fail "a published host range must block port $_rp_port"
+    fi
+    assert_contains "$_out" "already published by container 'rangepub'" "range publisher should block port $_rp_port"
+  done
+  env AGLOG_TEST_MAX_INSTANCES=10 "$TESTENV" --instance range --port 24617 up >/dev/null
+  assert_eq "$(state_value terminusdb-test-range port)" '24617' 'a port outside the published range should remain usable'
+  run_testenv --instance range down --rm >/dev/null
+
+  printf '1\n' >"$FAKE_PODMAN_STATE/rangepub6.running"
+  : >"$FAKE_PODMAN_STATE/rangepub6.managed"
+  : >"$FAKE_PODMAN_STATE/rangepub6.instance"
+  printf '[::1]:24620-24622->6363-6365/tcp\n' >"$FAKE_PODMAN_STATE/rangepub6.ports"
+  if _out=$(run_testenv --instance range6 --port 24621 up 2>&1); then
+    fail 'an IPv6 published host range must block its interior port'
+  fi
+  assert_contains "$_out" "already published by container 'rangepub6'" 'IPv6 range publisher should be parsed'
+  assert_no_live_podman_target
+  ok 'published host port ranges are matched inclusively for IPv4 and IPv6'
+}
+
+test_prune_rejects_instance_selection() {
+  reset_state
+  make_managed_container terminusdb-test-stopped stopped 24630 0
+  if _out=$(run_testenv --instance foo prune 2>&1); then
+    fail 'prune must reject an explicitly selected instance'
+  fi
+  assert_contains "$_out" 'prune is global' 'CLI instance prune refusal should be clear'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-stopped.running" 'rejected instance prune must not remove anything'
+
+  if _out=$(env AGLOG_TEST_INSTANCE=foo "$TESTENV" prune 2>&1); then
+    fail 'prune must reject an environment-selected instance'
+  fi
+  assert_contains "$_out" 'prune is global' 'environment instance prune refusal should be clear'
+  assert_file "$FAKE_PODMAN_STATE/terminusdb-test-stopped.running" 'rejected environment prune must not remove anything'
+
+  _out=$(run_testenv prune)
+  assert_contains "$_out" 'removed stopped test container terminusdb-test-stopped' 'plain global prune should still work'
+  assert_no_file "$FAKE_PODMAN_STATE/terminusdb-test-stopped.running" 'plain prune should remove the stopped managed container'
+  assert_no_live_podman_target
+  ok 'prune rejects CLI and environment instance selection'
+}
+
+test_default_compatibility
+test_default_run
+test_named_derivation_and_explicit_ports
+test_derived_collision_probe
+test_collision_refusal_and_validation
+test_cap_enforcement
+test_named_run_url
+test_status_and_cleanup
+test_live_name_never_targeted
+test_unsafe_existing_ports_refused
+test_orphan_live_port_regression
+test_non_test_container_exclusion
+test_external_port_collisions
+test_default_inclusive_cap
+test_portless_status_and_cap
+test_label_without_publisher_refused
+test_label_safe_actual_live_port_refused
+test_label_mismatch_refused
+test_orphan_ipv6_publisher
+test_restart_stopped_instance
+test_multiple_binding_validation
+test_non_managed_prefix_exclusion
+test_status_probes_only_running_managed
+test_published_port_ranges
+test_prune_rejects_instance_selection
+
+echo "1..$PASS_COUNT"
+echo "all testenv self-tests passed (stubbed podman/curl/lsof only)"

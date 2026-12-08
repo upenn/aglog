@@ -1,64 +1,932 @@
 #!/bin/sh
-# tools/testenv — lifecycle for the test-only TerminusDB instance (:6364).
+# tools/testenv — lifecycle for test-only TerminusDB instances.
 #
 # The standing test-separation directive: suites must run against their own
 # instance so testing never impacts dogfooding or client work. Live tests
-# read AGLOG_URL via LoadConfig, so pointing the env at :6364 redirects the
-# whole suite; the dogfood stack (:6363 / :8787) is untouched.
+# read AGLOG_URL via LoadConfig, so pointing the env at a test instance
+# redirects the whole suite; the dogfood stack (:6363 / :8787) is untouched.
+#
+# Default (no --instance): container terminusdb-test on :6364, preserving the
+# original single-instance behavior. Named instances use container
+# terminusdb-test-NAME and a localhost-only port:
+#   * --port PORT wins when supplied;
+#   * otherwise the port is 20000 + (cksum(NAME) % 20000), probing upward
+#     through 20000-39999 if another container or host listener owns it.
+# Names are lowercase alphanumerics/hyphens. Ports must be 1024-65535 and
+# 6363 (live TerminusDB) is always refused. The automatic range never uses
+# the default test port 6364.
 #
 # Usage:
-#   tools/testenv up        start terminusdb-test and wait until healthy
-#   tools/testenv down      stop the test instance (storage is ephemeral)
-#   tools/testenv status    health + DB inventory of both instances
-#   tools/testenv run CMD…  ensure the instance is up, then run CMD with
-#                           AGLOG_URL pointing at it (e.g.
-#                           tools/testenv run go test ./...)
+#   tools/testenv [--instance NAME [--port PORT]] up
+#   tools/testenv [--instance NAME [--port PORT]] down [--rm]
+#   tools/testenv [--instance NAME [--port PORT]] run CMD…
+#   tools/testenv status
+#   tools/testenv prune
+#
+# Examples:
+#   tools/testenv up
+#   tools/testenv --instance review-a up
+#   tools/testenv --instance review-a --port 24500 run go test ./...
+#   tools/testenv --instance review-a down --rm
+#   tools/testenv status
+#   tools/testenv prune
+#
+# Environment equivalents:
+#   AGLOG_TEST_INSTANCE=review-a
+#   AGLOG_TEST_PORT=24500              # requires AGLOG_TEST_INSTANCE
+#   AGLOG_TEST_MAX_INSTANCES=3         # soft cap on running test instances
+#
+# down stops an instance and keeps its container-local storage. down --rm
+# removes the selected container; prune removes all stopped managed test
+# containers. prune is global and rejects instance selection. Live container
+# "terminusdb" is never a testenv target.
 set -eu
 
-TEST_URL="http://127.0.0.1:6364"
 LIVE_URL="http://127.0.0.1:6363"
+LIVE_PORT=6363
+DEFAULT_URL="http://127.0.0.1:6364"
+DEFAULT_PORT=6364
+DEFAULT_CONTAINER="terminusdb-test"
+LIVE_CONTAINER="terminusdb"
 CREDS="admin:root"
 
-probe() { # probe URL label n
-  i=0
-  while [ "$i" -lt 30 ]; do
+TEST_IMAGE="terminusdb/terminusdb-server:v12.1.0-rc5"
+MANAGED_LABEL="io.aglog.testenv"
+INSTANCE_LABEL="io.aglog.testenv.instance"
+PORT_LABEL="io.aglog.testenv.port"
+PORT_BASE=20000
+PORT_SPAN=20000
+# Inspect format for every configured binding of the container's 6363/tcp
+# port. The hp= prefix preserves empty (invalid) HostPort entries.
+# shellcheck disable=SC2016 # Go template must remain a literal string.
+PORT_BINDINGS_FORMAT='{{range $p, $b := .HostConfig.PortBindings}}{{if eq $p "6363/tcp"}}{{range $i, $v := $b}}{{printf "hp=%s\n" $v.HostPort}}{{end}}{{end}}{{end}}'
+
+CDPATH=
+export CDPATH
+SCRIPT_DIR=$(cd -P "$(dirname "$0")" && pwd)
+ROOT_DIR=$(cd -P "$SCRIPT_DIR/.." && pwd)
+
+usage() {
+  cat <<'EOF'
+Usage:
+  tools/testenv [--instance NAME [--port PORT]] up
+  tools/testenv [--instance NAME [--port PORT]] down [--rm]
+  tools/testenv [--instance NAME [--port PORT]] run CMD...
+  tools/testenv status
+  tools/testenv prune
+
+With no --instance, commands manage terminusdb-test on 127.0.0.1:6364.
+Named instances use container terminusdb-test-NAME. If --port is omitted,
+the port is 20000 + (cksum(NAME) % 20000), probing upward within
+20000-39999 past ports published by other containers or used by host
+listeners.
+
+Options:
+  --instance NAME   Select an isolated test instance (lowercase letters,
+                    digits, and hyphens; max 48 characters).
+  --port PORT       Explicit localhost port for a named instance. Valid
+                    range is 1024-65535; 6363 is always refused.
+  -h, --help        Show this help.
+
+Environment:
+  AGLOG_TEST_INSTANCE       Same as --instance.
+  AGLOG_TEST_PORT           Same as --port (requires an instance).
+  AGLOG_TEST_MAX_INSTANCES  Soft cap on running managed test instances
+                            (default 3; already-running instances stay up).
+
+Lifecycle:
+  down              Stop the selected instance, keeping container storage.
+  down --rm         Stop and remove the selected container.
+  prune             Remove every stopped managed test container. prune is
+                    global; --instance and AGLOG_TEST_INSTANCE are rejected.
+  status            Show live health plus every managed test instance.
+                    status is global; --instance does not filter it. Only
+                    running managed instances are HTTP-probed.
+
+The live container "terminusdb" and live host port 6363 are never targeted.
+EOF
+}
+
+die() {
+  echo "testenv: $*" >&2
+  exit 1
+}
+
+usage_error() {
+  echo "testenv: $*" >&2
+  echo "Try 'tools/testenv --help' for usage." >&2
+  exit 2
+}
+
+is_test_container_name() {
+  [ "$1" = "$DEFAULT_CONTAINER" ] && return 0
+  case $1 in
+    "$DEFAULT_CONTAINER"-?*)
+      # The prefix is safe only while it can never collapse to the live
+      # container name. Keep this check adjacent to all name construction.
+      [ "$1" != "$LIVE_CONTAINER" ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_instance() {
+  [ -n "$1" ] || usage_error "--instance requires a non-empty NAME"
+  [ "${#1}" -le 48 ] || usage_error "instance name is too long (max 48 characters)"
+  case $1 in
+    *[!a-z0-9-]*|-*|*-)
+      usage_error "invalid instance '$1' (use lowercase letters, digits, and hyphens; start/end alphanumeric)"
+      ;;
+  esac
+}
+
+validate_port() {
+  _vp_port=$1
+  case $_vp_port in
+    ''|*[!0-9]*|0*)
+      usage_error "invalid port '$_vp_port' (use decimal 1024-65535; 6363 is reserved for live)"
+      ;;
+  esac
+  [ "${#_vp_port}" -le 5 ] || usage_error "invalid port '$_vp_port' (use decimal 1024-65535)"
+  if [ "$_vp_port" -lt 1024 ] || [ "$_vp_port" -gt 65535 ]; then
+    usage_error "invalid port '$_vp_port' (use 1024-65535)"
+  fi
+  [ "$_vp_port" -ne "$LIVE_PORT" ] || usage_error "port 6363 is reserved for the live TerminusDB; refusing to bind it"
+}
+
+is_valid_port_number() { # PORT — canonical decimal 1024-65535
+  case ${1:-} in
+    ''|*[!0-9]*|0*) return 1 ;;
+  esac
+  [ "${#1}" -le 5 ] || return 1
+  [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
+is_safe_test_port() { # PORT — valid and not the live listener
+  is_valid_port_number "$1" || return 1
+  [ "$1" -ne "$LIVE_PORT" ]
+}
+
+validate_existing_named_port() { # CONTAINER INSTANCE PORT
+  _venp_container=$1
+  _venp_instance=$2
+  _venp_port=$3
+  _venp_cleanup="tools/testenv --instance $_venp_instance down --rm"
+  if [ -z "$_venp_port" ]; then
+    die "test container '$_venp_container' has no discoverable published port; refusing to use it; remove it with '$_venp_cleanup'"
+  fi
+  if ! is_valid_port_number "$_venp_port"; then
+    die "test container '$_venp_container' has invalid published port '$_venp_port'; refusing to use it; remove it with '$_venp_cleanup'"
+  fi
+  if [ "$_venp_port" -eq "$LIVE_PORT" ]; then
+    die "test container '$_venp_container' uses live port 6363; refusing to target it; remove it with '$_venp_cleanup'"
+  fi
+}
+
+probe() { # probe URL label
+  _probe_i=0
+  while [ "$_probe_i" -lt 30 ]; do
     if curl -s -m 3 -u "$CREDS" -o /dev/null "$1/api/info" 2>/dev/null; then
-      echo "$2: up (${i}x poll)"
+      echo "$2: up (${_probe_i}x poll)"
       return 0
     fi
-    i=$((i + 1)); sleep 1
+    _probe_i=$((_probe_i + 1))
+    sleep 1
   done
-  echo "$2: NOT reachable after ${i}s" >&2
+  echo "$2: NOT reachable after ${_probe_i}s" >&2
   return 1
 }
 
-case "${1:-}" in
-  up)
-    if podman container exists terminusdb-test 2>/dev/null; then
-      podman start terminusdb-test >/dev/null 2>&1 || true
+container_exists() {
+  podman container exists "$1" 2>/dev/null
+}
+
+container_running() {
+  _cr_state=$(podman container inspect --format '{{.State.Running}}' "$1" 2>/dev/null) || return 1
+  [ "$_cr_state" = "true" ]
+}
+
+container_label() { # container_label CONTAINER LABEL
+  _cl_value=$(podman container inspect --format "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null) || return 1
+  [ "$_cl_value" != "<no value>" ] || _cl_value=
+  printf '%s\n' "$_cl_value"
+}
+
+# Ownership boundary for every global operation (status/prune/cap/collision).
+# A container is ours only when it carries the managed label plus the
+# instance metadata implied by its reserved name, or when it is a genuinely
+# unlabeled pre-label orphan under that name. Explicitly non-managed or
+# inconsistent labels are never adopted.
+container_owned() { # container_owned CONTAINER
+  _co_name=$1
+  is_test_container_name "$_co_name" || return 1
+  [ "$_co_name" != "$LIVE_CONTAINER" ] || return 1
+  _co_managed=$(container_label "$_co_name" "$MANAGED_LABEL") || return 1
+  _co_instance=$(container_label "$_co_name" "$INSTANCE_LABEL") || return 1
+  _co_port=$(container_label "$_co_name" "$PORT_LABEL") || return 1
+  if [ -z "$_co_managed" ] && [ -z "$_co_instance" ] && [ -z "$_co_port" ]; then
+    return 0
+  fi
+  [ "$_co_managed" = "managed" ] || return 1
+  if [ "$_co_name" = "$DEFAULT_CONTAINER" ]; then
+    _co_expected=default
+  else
+    _co_expected=${_co_name#"$DEFAULT_CONTAINER"-}
+  fi
+  [ "$_co_instance" = "$_co_expected" ]
+}
+
+# Print the host port actually published for the TerminusDB container port.
+# The io.aglog.testenv.port label is metadata only: it is accepted only when
+# it agrees with the real binding. Every binding of container port 6363 is
+# checked: an invalid or host-6363 binding refuses, and multiple distinct
+# safe ports are ambiguous. Repeated bindings of the same port (IPv4/IPv6)
+# are fine. On failure, print a reason on stdout and return non-zero so
+# callers can refuse (up/run) or warn (status).
+container_port() {
+  _cp_name=$1
+  _cp_label=$(container_label "$_cp_name" "$PORT_LABEL") || _cp_label=
+
+  # `podman port` reports live bindings, so it is authoritative for running
+  # containers. It prints nothing for stopped containers; fall back to every
+  # configured binding from inspect so a stopped instance can be restarted.
+  _cp_mapping=$(podman port "$_cp_name" 2>/dev/null) || _cp_mapping=
+  _cp_source=port
+  if [ -z "$_cp_mapping" ]; then
+    if container_running "$_cp_name"; then
+      _cp_mapping=
     else
-      podman compose -f docker-compose.yml up -d terminusdb-test
+      _cp_mapping=$(podman container inspect --format "$PORT_BINDINGS_FORMAT" "$_cp_name" 2>/dev/null) || _cp_mapping=
+      _cp_source=inspect
     fi
+  fi
+
+  # Normalize both sources to hp=PORT / bad=TEXT lines. For `podman port`,
+  # only the container's 6363/tcp mappings matter; other container ports are
+  # unrelated to the test endpoint.
+  _cp_entries=
+  if [ -n "$_cp_mapping" ]; then
+    _cp_entries=$(printf '%s\n' "$_cp_mapping" | awk -v source="$_cp_source" '
+      source == "inspect" {
+        if ($0 ~ /^hp=/) { print; next }
+        if ($0 ~ /^[[:space:]]*$/) { next }
+        print "bad=" $0
+        next
+      }
+      /^6363\/tcp([ \t]|$)/ {
+        if ($0 !~ /->/) { print "bad=" $0; next }
+        _line = $0
+        sub(/^.*->[ \t]*/, "", _line)
+        sub(/[ \t\r]+$/, "", _line)
+        if (_line ~ /:[^:]*$/) {
+          _port = _line
+          sub(/^.*:/, "", _port)
+          print "hp=" _port
+        } else {
+          print "bad=" _line
+        }
+      }
+    ')
+  fi
+
+  _cp_ports=
+  _cp_invalid=
+  _cp_has_invalid=0
+  _cp_live=0
+  _cp_oldifs=$IFS
+  IFS='
+'
+  for _cp_entry in $_cp_entries; do
+    case $_cp_entry in
+      hp=*)
+        _cp_port=${_cp_entry#hp=}
+        if ! is_valid_port_number "$_cp_port"; then
+          _cp_has_invalid=1
+          [ -n "$_cp_invalid" ] || _cp_invalid=$_cp_port
+        elif [ "$_cp_port" -eq "$LIVE_PORT" ]; then
+          _cp_live=1
+        else
+          case " $_cp_ports " in
+            *" $_cp_port "*) ;;
+            *) _cp_ports="$_cp_ports $_cp_port" ;;
+          esac
+        fi
+        ;;
+      bad=*)
+        _cp_has_invalid=1
+        _cp_bad=${_cp_entry#bad=}
+        [ -n "$_cp_invalid" ] || _cp_invalid=$_cp_bad
+        ;;
+    esac
+  done
+  IFS=$_cp_oldifs
+
+  if [ "$_cp_live" -eq 1 ]; then
+    printf 'uses live port 6363\n'
+    return 1
+  fi
+  if [ "$_cp_has_invalid" -eq 1 ]; then
+    printf "has invalid published port '%s'\n" "$_cp_invalid"
+    return 1
+  fi
+  # Intentional word splitting of the space-separated port list.
+  # shellcheck disable=SC2086
+  set -- $_cp_ports
+  if [ "$#" -gt 1 ]; then
+    printf "has ambiguous published ports '%s' and '%s'\n" "$1" "$2"
+    return 1
+  fi
+  _cp_actual=${1:-}
+
+  if [ -z "$_cp_actual" ]; then
+    if [ -n "$_cp_label" ]; then
+      printf "has no published port (label records '%s')\n" "$_cp_label"
+      return 1
+    fi
+    # No label and no publisher: genuinely portless.
+    return 0
+  fi
+  if ! is_valid_port_number "$_cp_actual"; then
+    printf "has invalid published port '%s'\n" "$_cp_actual"
+    return 1
+  fi
+  if [ "$_cp_actual" -eq "$LIVE_PORT" ]; then
+    printf 'uses live port 6363\n'
+    return 1
+  fi
+  if [ -n "$_cp_label" ] && [ "$_cp_label" != "$_cp_actual" ]; then
+    printf "port label mismatch: label records '%s' but the actual published port is '%s'\n" \
+      "$_cp_label" "$_cp_actual"
+    return 1
+  fi
+  printf '%s\n' "$_cp_actual"
+}
+
+# List only containers this tool may manage. The live name can never pass
+# is_test_container_name. The reserved name prefix also catches stopped or
+# pre-label orphans so status/prune/cap/collision checks do not lose them,
+# but explicit non-managed labels and inconsistent instance metadata are
+# excluded by container_owned.
+managed_names() {
+  {
+    if container_exists "$DEFAULT_CONTAINER"; then
+      printf '%s\n' "$DEFAULT_CONTAINER"
+    fi
+    podman ps -a --format '{{.Names}}' 2>/dev/null || true
+  } | awk 'NF && !seen[$0]++' | while IFS= read -r _mn_name; do
+    if container_owned "$_mn_name"; then
+      printf '%s\n' "$_mn_name"
+    fi
+  done
+}
+
+find_port_owner() { # find_port_owner PORT [EXCLUDED_CONTAINER]
+  _fpo_port=$1
+  _fpo_excluded=${2:-}
+  for _fpo_name in $(managed_names); do
+    [ "$_fpo_name" != "$_fpo_excluded" ] || continue
+    _fpo_owner_port=$(container_port "$_fpo_name") || continue
+    [ -n "$_fpo_owner_port" ] || continue
+    # An unsafe/invalid recorded port is not a usable test endpoint. The
+    # all-container publish check below still sees its real host binding.
+    is_safe_test_port "$_fpo_owner_port" || continue
+    if [ "$_fpo_owner_port" = "$_fpo_port" ]; then
+      printf '%s\n' "$_fpo_name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+published_port_owner() { # published_port_owner PORT [EXCLUDED_CONTAINER]
+  _ppo_port=$1
+  _ppo_excluded=${2:-}
+  # Podman has no `publish` ps filter. Read name/ports pairs and match the
+  # published host port in the comma-separated mapping list (IPv4 or IPv6).
+  # The host side is everything before "->"; its port is after the last
+  # colon and may be a single port or an inclusive low-high range.
+  _ppo_rows=$(podman ps -a --format '{{.Names}}\t{{.Ports}}' 2>/dev/null) || return 1
+  [ -n "$_ppo_rows" ] || return 1
+  printf '%s\n' "$_ppo_rows" | awk -F '\t' -v port="$_ppo_port" -v excluded="$_ppo_excluded" '
+    function host_port_matches(spec,    parts, n, hp, bounds, lo, hi) {
+      gsub(/^[ \t]+|[ \t]+$/, "", spec)
+      n = split(spec, parts, ":")
+      if (n < 2) return 0
+      hp = parts[n]
+      if (hp ~ /^[0-9]+-[0-9]+$/) {
+        split(hp, bounds, "-")
+        lo = bounds[1] + 0
+        hi = bounds[2] + 0
+        if (lo > hi) { lo = bounds[2] + 0; hi = bounds[1] + 0 }
+        return (port + 0 >= lo && port + 0 <= hi)
+      }
+      if (hp ~ /^[0-9]+$/) return (hp + 0 == port + 0)
+      return 0
+    }
+    {
+      name = $1
+      ports = $2
+      if (name == "" || name == excluded) next
+      n = split(ports, mapping, /, */)
+      for (i = 1; i <= n; i++) {
+        _arrow = index(mapping[i], "->")
+        if (!_arrow) continue
+        if (host_port_matches(substr(mapping[i], 1, _arrow - 1))) {
+          print name
+          found = 1
+          exit
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+host_port_in_use() { # host_port_in_use PORT
+  _hpi_port=$1
+  if command -v lsof >/dev/null 2>&1; then
+    if lsof -nP "-iTCP:$_hpi_port" -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
+    return 1
+  elif command -v ss >/dev/null 2>&1; then
+    _hpi_out=$(ss -ltn "sport = :$_hpi_port" 2>/dev/null) || return 1
+    printf '%s\n' "$_hpi_out" | awk 'NR > 1 && NF { found=1; exit } END { exit !found }'
+    return $?
+  fi
+  return 1
+}
+
+port_in_use() { # port_in_use PORT [EXCLUDED_CONTAINER]
+  _piu_port=$1
+  _piu_excluded=${2:-}
+  PORT_COLLISION_KIND=
+  PORT_COLLISION_OWNER=
+  if _piu_owner=$(find_port_owner "$_piu_port" "$_piu_excluded"); then
+    PORT_COLLISION_KIND=managed
+    PORT_COLLISION_OWNER=$_piu_owner
+    return 0
+  fi
+  if _piu_owner=$(published_port_owner "$_piu_port" "$_piu_excluded"); then
+    PORT_COLLISION_KIND=container
+    PORT_COLLISION_OWNER=$_piu_owner
+    return 0
+  fi
+  if host_port_in_use "$_piu_port"; then
+    PORT_COLLISION_KIND=host
+    return 0
+  fi
+  return 1
+}
+
+ensure_port_available() { # ensure_port_available PORT [EXCLUDED_CONTAINER]
+  _epa_port=$1
+  _epa_excluded=${2:-}
+  if port_in_use "$_epa_port" "$_epa_excluded"; then
+    case $PORT_COLLISION_KIND in
+      managed)
+        die "refusing to start test instance '$DISPLAY_NAME': port $_epa_port is already published by managed test container '$PORT_COLLISION_OWNER'; choose another --port"
+        ;;
+      container)
+        die "refusing to start test instance '$DISPLAY_NAME': port $_epa_port is already published by container '$PORT_COLLISION_OWNER'; choose another --port"
+        ;;
+      host)
+        die "refusing to start test instance '$DISPLAY_NAME': port $_epa_port is already in use by a host listener; choose another --port"
+        ;;
+    esac
+  fi
+}
+
+derive_port() {
+  _dp_sum=$(printf '%s' "$INSTANCE" | cksum | awk '{print $1}')
+  _dp_candidate=$((PORT_BASE + (_dp_sum % PORT_SPAN)))
+  _dp_start=$_dp_candidate
+  while :; do
+    if ! port_in_use "$_dp_candidate"; then
+      printf '%s\n' "$_dp_candidate"
+      return 0
+    fi
+    _dp_candidate=$((_dp_candidate + 1))
+    if [ "$_dp_candidate" -ge $((PORT_BASE + PORT_SPAN)) ]; then
+      _dp_candidate=$PORT_BASE
+    fi
+    [ "$_dp_candidate" -ne "$_dp_start" ] || die "no free deterministic test port in ${PORT_BASE}-$((PORT_BASE + PORT_SPAN - 1))"
+  done
+}
+
+max_instances() {
+  _mi_max=${AGLOG_TEST_MAX_INSTANCES:-3}
+  case $_mi_max in
+    ''|*[!0-9]*|0*)
+      die "invalid AGLOG_TEST_MAX_INSTANCES='$_mi_max' (use a positive integer)"
+      ;;
+  esac
+  printf '%s\n' "$_mi_max"
+}
+
+running_managed_count() {
+  _rmc_count=0
+  for _rmc_name in $(managed_names); do
+    if container_running "$_rmc_name"; then
+      _rmc_count=$((_rmc_count + 1))
+    fi
+  done
+  printf '%s\n' "$_rmc_count"
+}
+
+check_cap() {
+  _cc_max=$(max_instances)
+  _cc_running=$(running_managed_count)
+  if [ "$_cc_running" -ge "$_cc_max" ]; then
+    die "refusing to start test instance '$DISPLAY_NAME': $_cc_running managed test instances are already running (cap $_cc_max; set AGLOG_TEST_MAX_INSTANCES to override)"
+  fi
+}
+
+verify_selected_container() {
+  if container_owned "$CONTAINER"; then
+    return 0
+  fi
+  if [ "$NAMED" -eq 1 ]; then
+    die "container '$CONTAINER' exists but is not managed by testenv for instance '$INSTANCE'; refusing to touch it"
+  fi
+  die "container '$CONTAINER' exists but is not managed by testenv; refusing to touch it"
+}
+
+start_named_container() {
+  # No --volume: storage is container-local and ephemeral, matching the
+  # compose test service. The environment and image intentionally mirror it.
+  podman run -d \
+    --name "$CONTAINER" \
+    --restart no \
+    --label "$MANAGED_LABEL=managed" \
+    --label "$INSTANCE_LABEL=$INSTANCE" \
+    --label "$PORT_LABEL=$PORT" \
+    --publish "127.0.0.1:$PORT:6363" \
+    --env TERMINUSDB_ADMIN_PASS=root \
+    --env TERMINUSDB_INDEXER_BACKEND=vectorlink \
+    --env TERMINUSDB_STORE=/app/terminusdb/storage \
+    --env VECTORLINK_EMBED_PROVIDER=openai_compatible \
+    --env VECTORLINK_EMBED_URL=http://host.containers.internal:11434 \
+    --env VECTORLINK_MODEL=hf.co/nomic-ai/nomic-embed-text-v2-moe-GGUF:Q8_0 \
+    --env VECTORLINK_DIM=768 \
+    "$TEST_IMAGE" >/dev/null
+}
+
+command_up() {
+  if container_exists "$CONTAINER"; then
+    verify_selected_container
+    if ! _cu_existing_port=$(container_port "$CONTAINER"); then
+      die "test container '$CONTAINER' ${_cu_existing_port:-has an unusable published port}; refusing to use it"
+    fi
+    if [ "$NAMED" -eq 1 ]; then
+      validate_existing_named_port "$CONTAINER" "$INSTANCE" "$_cu_existing_port"
+    else
+      if [ -z "$_cu_existing_port" ]; then
+        die "default container '$DEFAULT_CONTAINER' has no discoverable published port; refusing to use it; remove it with 'tools/testenv down --rm'"
+      fi
+      if [ "$_cu_existing_port" != "$DEFAULT_PORT" ]; then
+        die "default container '$DEFAULT_CONTAINER' is configured for port $_cu_existing_port, not $DEFAULT_PORT; refusing to guess"
+      fi
+    fi
+    if [ "$EXPLICIT_PORT" -eq 1 ] && [ "$PORT_REQUEST" != "$_cu_existing_port" ]; then
+      die "test instance '$DISPLAY_NAME' already uses port $_cu_existing_port; use 'down --rm' before changing --port"
+    fi
+    PORT=$_cu_existing_port
+    if ! container_running "$CONTAINER"; then
+      ensure_port_available "$PORT" "$CONTAINER"
+      check_cap
+      podman start "$CONTAINER" >/dev/null 2>&1 || die "failed to start test container '$CONTAINER'"
+    fi
+  else
+    if [ "$NAMED" -eq 1 ]; then
+      if [ "$EXPLICIT_PORT" -eq 1 ]; then
+        PORT=$PORT_REQUEST
+      else
+        PORT=$(derive_port)
+      fi
+    else
+      PORT=$DEFAULT_PORT
+    fi
+    ensure_port_available "$PORT"
+    check_cap
+    if [ "$NAMED" -eq 0 ]; then
+      # Keep the original default path byte-for-byte in intent: the compose
+      # service remains the source of truth for the default test instance.
+      (cd "$ROOT_DIR" && podman compose -f docker-compose.yml up -d terminusdb-test)
+    else
+      start_named_container
+    fi
+  fi
+  TEST_URL="http://127.0.0.1:$PORT"
+  if [ "$NAMED" -eq 1 ]; then
+    probe "$TEST_URL" "test instance $INSTANCE"
+  else
     probe "$TEST_URL" "test instance"
+  fi
+}
+
+command_down() {
+  _cd_rm=0
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --rm) _cd_rm=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_error "unknown down option '$1'" ;;
+    esac
+  done
+
+  if ! container_exists "$CONTAINER"; then
+    if [ "$NAMED" -eq 1 ]; then
+      echo "test instance $INSTANCE: not running"
+    else
+      # The original default down always printed the storage reminder after
+      # its not-running notice.
+      echo "test instance: not running"
+      echo "test instance stopped (storage stays until the container is removed)"
+    fi
+    return 0
+  fi
+  verify_selected_container
+
+  if [ "$_cd_rm" -eq 1 ]; then
+    podman rm -f "$CONTAINER" >/dev/null 2>&1 || die "failed to remove test container '$CONTAINER'"
+    echo "test instance $DISPLAY_NAME: removed"
+  elif [ "$NAMED" -eq 0 ]; then
+    # Preserve the original default down output.
+    podman stop "$CONTAINER" >/dev/null 2>&1 || echo "test instance: not running"
+    echo "test instance stopped (storage stays until the container is removed)"
+  else
+    podman stop "$CONTAINER" >/dev/null 2>&1 || echo "test instance $INSTANCE: not running"
+    echo "test instance $INSTANCE stopped (storage stays until the container is removed)"
+  fi
+}
+
+command_prune() {
+  [ "$#" -eq 0 ] || usage_error "prune takes no arguments"
+  _cp_removed=0
+  for _cp_name in $(managed_names); do
+    # Defense in depth: managed_names already filters, but never issue a
+    # destructive command until the name is checked again.
+    is_test_container_name "$_cp_name" || continue
+    [ "$_cp_name" != "$LIVE_CONTAINER" ] || continue
+    if ! container_running "$_cp_name"; then
+      podman rm "$_cp_name" >/dev/null 2>&1 || die "failed to remove stopped test container '$_cp_name'"
+      echo "removed stopped test container $_cp_name"
+      _cp_removed=$((_cp_removed + 1))
+    fi
+  done
+  [ "$_cp_removed" -gt 0 ] || echo "no stopped managed test containers to remove"
+}
+
+show() { # show URL — DB inventory for status
+  curl -s -m 5 -u "$CREDS" "$1/api/db/admin" | python3 -c 'import json,sys; print(" ".join(d["path"] for d in json.load(sys.stdin)))' 2>/dev/null || echo "(unreachable)"
+}
+
+status_named_instances() {
+  for _sni_name in $(managed_names); do
+    [ "$_sni_name" != "$DEFAULT_CONTAINER" ] || continue
+    is_test_container_name "$_sni_name" || continue
+    _sni_instance=$(container_label "$_sni_name" "$INSTANCE_LABEL") || _sni_instance=
+    [ -n "$_sni_instance" ] || _sni_instance=${_sni_name#"$DEFAULT_CONTAINER"-}
+    _sni_cleanup=${_sni_name#"$DEFAULT_CONTAINER"-}
+    _sni_status=0
+    _sni_port=$(container_port "$_sni_name") || _sni_status=$?
+    if [ "$_sni_status" -ne 0 ]; then
+      printf "testenv: warning: skipping test container '%s': %s; remove it with 'tools/testenv --instance %s down --rm'\n" \
+        "$_sni_name" "$_sni_port" "$_sni_cleanup" >&2
+      continue
+    fi
+    if [ -z "$_sni_port" ]; then
+      # Portless managed containers still count toward the cap, so show them.
+      printf '%s|%s|\n' "$_sni_name" "$_sni_instance"
+      continue
+    fi
+    if ! is_valid_port_number "$_sni_port"; then
+      printf "testenv: warning: skipping test container '%s': invalid published port '%s'; remove it with 'tools/testenv --instance %s down --rm'\n" \
+        "$_sni_name" "$_sni_port" "$_sni_cleanup" >&2
+      continue
+    fi
+    if [ "$_sni_port" -eq "$LIVE_PORT" ]; then
+      printf "testenv: warning: skipping test container '%s': published port is live port 6363; remove it with 'tools/testenv --instance %s down --rm'\n" \
+        "$_sni_name" "$_sni_cleanup" >&2
+      continue
+    fi
+    printf '%s|%s|%s\n' "$_sni_name" "$_sni_instance" "$_sni_port"
+  done
+  return 0
+}
+
+command_status() {
+  [ "$#" -eq 0 ] || usage_error "status takes no arguments"
+
+  curl -s -m 3 -u "$CREDS" -o /dev/null -w "live  (6363): HTTP %{http_code} in %{time_total}s\n" "$LIVE_URL/api/info" || echo "live  (6363): down"
+
+  # Only an owned default container is inspected or probed. An explicitly
+  # non-managed terminusdb-test is not ours and is omitted entirely; an
+  # absent default is reported down without any HTTP request.
+  _cs_default_mode=absent
+  if container_exists "$DEFAULT_CONTAINER"; then
+    if ! container_owned "$DEFAULT_CONTAINER"; then
+      _cs_default_mode=skip
+    else
+      _cs_default_mode=normal
+      _cs_default_status=0
+      _cs_default_port=$(container_port "$DEFAULT_CONTAINER") || _cs_default_status=$?
+      if [ "$_cs_default_status" -ne 0 ]; then
+        printf "testenv: warning: skipping test container '%s': %s; remove it with 'tools/testenv down --rm'\n" \
+          "$DEFAULT_CONTAINER" "$_cs_default_port" >&2
+        _cs_default_mode=skip
+      elif [ -z "$_cs_default_port" ]; then
+        _cs_default_mode=portless
+      elif [ "$_cs_default_port" != "$DEFAULT_PORT" ]; then
+        printf "testenv: warning: skipping test container '%s': published port %s is not the default test port %s; remove it with 'tools/testenv down --rm'\n" \
+          "$DEFAULT_CONTAINER" "$_cs_default_port" "$DEFAULT_PORT" >&2
+        _cs_default_mode=skip
+      elif ! container_running "$DEFAULT_CONTAINER"; then
+        _cs_default_mode=stopped
+      fi
+    fi
+  fi
+  case $_cs_default_mode in
+    skip)
+      ;;
+    portless)
+      printf 'test (no published port): no usable test URL\n'
+      ;;
+    stopped|absent)
+      printf 'test  (6364): down\n'
+      ;;
+    *)
+      curl -s -m 3 -u "$CREDS" -o /dev/null -w "test  (6364): HTTP %{http_code} in %{time_total}s\n" "$DEFAULT_URL/api/info" || echo "test  (6364): down"
+      ;;
+  esac
+
+  _cs_rows=$(status_named_instances)
+  for _cs_row in $_cs_rows; do
+    _cs_name=${_cs_row%%|*}
+    _cs_rest=${_cs_row#*|}
+    _cs_instance=${_cs_rest%%|*}
+    _cs_port=${_cs_rest#*|}
+    _cs_label="test-$_cs_instance"
+    if [ -z "$_cs_port" ]; then
+      printf '%s (no published port): no usable test URL\n' "$_cs_label"
+      continue
+    fi
+    if ! container_running "$_cs_name"; then
+      printf '%s (%s): down\n' "$_cs_label" "$_cs_port"
+      continue
+    fi
+    _cs_url="http://127.0.0.1:$_cs_port"
+    curl -s -m 3 -u "$CREDS" -o /dev/null -w "$_cs_label ($_cs_port): HTTP %{http_code} in %{time_total}s\n" "$_cs_url/api/info" || echo "$_cs_label ($_cs_port): down"
+  done
+
+  echo "live DBs:  $(show "$LIVE_URL")"
+  case $_cs_default_mode in
+    skip)
+      ;;
+    portless)
+      echo "test DBs:  (no published port)"
+      ;;
+    stopped|absent)
+      echo "test DBs:  (not running)"
+      ;;
+    *)
+      echo "test DBs:  $(show "$DEFAULT_URL")"
+      ;;
+  esac
+  for _cs_row in $_cs_rows; do
+    _cs_name=${_cs_row%%|*}
+    _cs_rest=${_cs_row#*|}
+    _cs_instance=${_cs_rest%%|*}
+    _cs_port=${_cs_rest#*|}
+    if [ -z "$_cs_port" ]; then
+      echo "test-$_cs_instance DBs:  (no published port)"
+      continue
+    fi
+    if ! container_running "$_cs_name"; then
+      echo "test-$_cs_instance DBs:  (not running)"
+      continue
+    fi
+    echo "test-$_cs_instance DBs:  $(show "http://127.0.0.1:$_cs_port")"
+  done
+}
+
+# ---- argument parsing -------------------------------------------------------
+
+ENV_INSTANCE=${AGLOG_TEST_INSTANCE:-}
+ENV_INSTANCE_SET=0
+[ -z "$ENV_INSTANCE" ] || ENV_INSTANCE_SET=1
+INSTANCE=$ENV_INSTANCE
+PORT_REQUEST=${AGLOG_TEST_PORT:-}
+EXPLICIT_PORT=0
+INSTANCE_SET=0
+[ -z "$PORT_REQUEST" ] || EXPLICIT_PORT=1
+
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --instance)
+      [ "$#" -ge 2 ] || usage_error "--instance requires a NAME"
+      INSTANCE=$2
+      INSTANCE_SET=1
+      shift 2
+      ;;
+    --instance=*)
+      INSTANCE=${1#*=}
+      INSTANCE_SET=1
+      shift
+      ;;
+    --port)
+      [ "$#" -ge 2 ] || usage_error "--port requires a PORT"
+      PORT_REQUEST=$2
+      EXPLICIT_PORT=1
+      shift 2
+      ;;
+    --port=*)
+      PORT_REQUEST=${1#*=}
+      EXPLICIT_PORT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      usage_error "unknown option '$1'"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+COMMAND=${1:-}
+[ -n "$COMMAND" ] || {
+  usage >&2
+  exit 2
+}
+
+NAMED=0
+if [ -n "$INSTANCE" ] || [ "$INSTANCE_SET" -eq 1 ]; then
+  validate_instance "$INSTANCE"
+  NAMED=1
+fi
+
+if [ "$EXPLICIT_PORT" -eq 1 ]; then
+  validate_port "$PORT_REQUEST"
+  if [ "$NAMED" -eq 0 ] && [ "$PORT_REQUEST" != "$DEFAULT_PORT" ]; then
+    usage_error "--port without --instance would change the default test endpoint; use --instance NAME --port PORT"
+  fi
+fi
+
+if [ "$NAMED" -eq 1 ]; then
+  CONTAINER="$DEFAULT_CONTAINER-$INSTANCE"
+  DISPLAY_NAME=$INSTANCE
+else
+  CONTAINER=$DEFAULT_CONTAINER
+  DISPLAY_NAME=default
+fi
+
+# Central safety invariant: testenv never operates on the live container.
+is_test_container_name "$CONTAINER" || die "refusing unsafe test container name '$CONTAINER'"
+[ "$CONTAINER" != "$LIVE_CONTAINER" ] || die "refusing to operate on live container '$LIVE_CONTAINER'"
+
+case $COMMAND in
+  up)
+    [ "$#" -eq 1 ] || usage_error "up takes no arguments"
+    command_up
     ;;
   down)
-    podman stop terminusdb-test >/dev/null 2>&1 || echo "test instance: not running"
-    echo "test instance stopped (storage stays until the container is removed)"
+    shift
+    command_down "$@"
     ;;
   status)
-    curl -s -m 3 -u "$CREDS" -o /dev/null -w "live  (6363): HTTP %{http_code} in %{time_total}s\n" "$LIVE_URL/api/info" || echo "live  (6363): down"
-    curl -s -m 3 -u "$CREDS" -o /dev/null -w "test  (6364): HTTP %{http_code} in %{time_total}s\n" "$TEST_URL/api/info" || echo "test  (6364): down"
-    show() { curl -s -m 5 -u "$CREDS" "$1/api/db/admin" | python3 -c 'import json,sys; print(" ".join(d["path"] for d in json.load(sys.stdin)))' 2>/dev/null || echo "(unreachable)"; }
-    echo "live DBs:  $(show "$LIVE_URL")"
-    echo "test DBs:  $(show "$TEST_URL")"
+    shift
+    command_status "$@"
+    ;;
+  prune)
+    shift
+    if [ "$INSTANCE_SET" -eq 1 ] || [ "$ENV_INSTANCE_SET" -eq 1 ]; then
+      usage_error "prune is global; it does not accept --instance or AGLOG_TEST_INSTANCE"
+    fi
+    command_prune "$@"
     ;;
   run)
     shift
-    "$0" up
+    if [ "${1:-}" = "--" ]; then
+      shift
+    fi
+    [ "$#" -gt 0 ] || usage_error "run requires a command (e.g. tools/testenv run go test ./...)"
+    command_up
     AGLOG_URL="$TEST_URL" "$@"
     ;;
+  -h|--help|help)
+    usage
+    ;;
   *)
-    echo "usage: $0 up|down|status|run CMD..." >&2
-    exit 2
+    usage_error "unknown command '$COMMAND'"
     ;;
 esac

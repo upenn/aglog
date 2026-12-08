@@ -16,7 +16,7 @@ compaction, draft until Tasks 18h/18i land.
 
 Contents: §1 podman machine · §2 storage, snapshots, restore · §3 dev-clone
 drill · §4 backup-recovery gotchas · §5 server wedge · §6 migrations +
-upgrades · §7 aglog serve timeouts · §8 test instance (:6364).
+upgrades · §7 aglog serve timeouts · §8 test instances (:6364 + named).
 
 ## 1. Podman machine
 
@@ -458,19 +458,24 @@ measured against the live DB, was ~54s), but any slow-but-legitimate
 handler now either completes inside 120s or fails with a real RST that is
 at least attributable, instead of a guaranteed mid-flight reset at 30s.
 
-## 8. Test instance (:6364) — the separation directive
+## 8. Test instances (:6364 + named) — the separation directive
 
 Suites never run against the dogfood stack. **TESTED** (2026-12-03,
-end-to-end with a known-name DB): the test-only instance lives at
+end-to-end with a known-name DB): the default test-only instance lives at
 `127.0.0.1:6364` (compose service `terminusdb-test`, same image + vectorlink
 env, **ephemeral container-local storage** — throwaway DBs must not grow
 the durable bind), managed by `tools/testenv`:
 
 - `tools/testenv up` — start + wait for health (30 × 1s polls)
 - `tools/testenv down` — stop (storage persists until the container is removed)
-- `tools/testenv status` — health + DB inventory of BOTH instances
-- `tools/testenv run CMD…` — ensure up, then run with
-  `AGLOG_URL=http://127.0.0.1:6364` (e.g. `tools/testenv run go test ./...`)
+- `tools/testenv down --rm` — stop + remove the selected container
+- `tools/testenv status` — live health + every managed test instance + DB inventory
+- `tools/testenv run CMD…` — ensure the selected instance is up, then run with
+  `AGLOG_URL` pointing at it (e.g. `tools/testenv run go test ./...`)
+
+No-argument commands keep the original single-instance behavior:
+`tools/testenv up|down|status|run` always manages `terminusdb-test` on
+`127.0.0.1:6364`.
 
 The mechanism is the config layer, not test-code changes: every live test
 builds its client from `LoadConfig()`, which reads `AGLOG_URL` (default
@@ -481,6 +486,174 @@ verified by creating a known-name DB and asserting it absent from the
 live instance. The dogfood daemon (:8787) and live DB are untouched by
 suite churn; a wedged test instance restarts without touching the live
 container (`podman restart terminusdb-test`).
+
+### 8.1 Independent instances for parallel suites
+
+Select a named instance (and optionally its port) before the command:
+
+```sh
+tools/testenv --instance review-a up                 # derived port
+tools/testenv --instance review-b --port 24501 up     # explicit port
+tools/testenv --instance review-a run go test ./...   # AGLOG_URL=:derived
+tools/testenv status                                  # all test instances
+tools/testenv --instance review-a down                # stop, keep storage
+tools/testenv --instance review-a down --rm           # stop + remove
+```
+
+Environment equivalents are `AGLOG_TEST_INSTANCE=NAME` and
+`AGLOG_TEST_PORT=PORT`; CLI flags take precedence. `AGLOG_TEST_PORT` requires
+an instance (setting it to 6364 without one is accepted as the unchanged
+default). Instance names are 1-48 lowercase alphanumerics/hyphens, starting
+and ending alphanumeric. Every named container is `terminusdb-test-NAME`;
+`terminusdb-test-NAME` can never be the live `terminusdb` container.
+
+Named instances use the same `terminusdb/terminusdb-server:v12.1.0-rc5`
+image and the same TerminusDB/vectorlink environment as the compose test
+service, with no host volume (container-local ephemeral storage). `down`
+keeps the stopped container's writable layer; `down --rm` discards it.
+
+Two suites can therefore run concurrently without sharing a backend:
+
+```sh
+tools/testenv --instance suite-a --port 24101 run go test ./... >/tmp/suite-a.log 2>&1 &
+a=$!
+tools/testenv --instance suite-b --port 24102 run go test ./... >/tmp/suite-b.log 2>&1 &
+b=$!
+wait "$a"; wait "$b"
+tools/testenv --instance suite-a down --rm
+tools/testenv --instance suite-b down --rm
+```
+
+Use a distinct instance name per concurrent suite. Reusing one name means
+sharing that backend, not creating another isolated copy.
+
+### 8.2 Port and collision rules
+
+- **Default:** `terminusdb-test` publishes `127.0.0.1:6364:6363` through the
+  compose service. This is fixed; a `--port` other than 6364 without
+  `--instance` is refused.
+- **Named, automatic port:** `20000 + (cksum(NAME) % 20000)`, i.e. the
+  deterministic range `20000-39999`. If any container publishes the candidate
+  or a host listener uses it, testenv probes upward (wrapping at 39999) until
+  it finds a port clear of both. The range excludes 6363 and 6364. Recreating
+  a stopped-and-removed name reproduces the same port when the pool is
+  unchanged.
+- **Named, explicit port:** `--port PORT` / `AGLOG_TEST_PORT` must be in
+  `1024-65535`; port **6363 is always refused** because it is the live
+  TerminusDB listener. Explicit ports must be free of every other container
+  publisher (running or stopped) and host listener — testenv refuses with a
+  clear message instead of letting podman fail the bind. An existing instance
+  keeps its recorded port when `--port` is omitted; changing it requires
+  `down --rm` first.
+- All test bindings are **127.0.0.1 only**. Named containers publish
+  `127.0.0.1:PORT:6363`; the `:6363` on the right is the container-internal
+  TerminusDB port, not a host binding. Host port 6363 is never bound.
+- Port ownership is checked in three layers: managed test containers
+  (including stopped ones), any other container publishing the candidate,
+  and host TCP listeners (`lsof` when available, otherwise `ss`). Because
+  Podman has no `publish` ps filter, the all-container check parses
+  `podman ps -a --format '{{.Names}}\t{{.Ports}}'` and matches the published
+  host port in the mapping list, including inclusive host port ranges
+  (`127.0.0.1:24614-24616->6363-6365/tcp` matches candidate 24615) and
+  IPv4/IPv6 forms. If neither `lsof` nor `ss` exists, the host listener
+  check is skipped.
+- Existing named containers must have a discoverable published port that is a
+  canonical decimal in `1024-65535` and is not 6363. The port is derived from
+  the container's real binding (`podman port`, or every configured binding for
+  a stopped container), not from the `io.aglog.testenv.port` label. Every
+  binding of container port 6363 is validated: any invalid or host-6363
+  binding refuses, multiple distinct safe ports are refused as ambiguous,
+  and repeated bindings of the same port over IPv4/IPv6 are accepted. A label
+  with no publisher, a label that disagrees with the resulting single
+  publisher, and malformed/out-of-range/live-port mappings are refused before
+  any probe or `run` child command. Pre-label orphans under the
+  `terminusdb-test-` prefix use their actual published port and are validated
+  the same way. `status` skips unsafe/mismatched containers with a cleanup
+  warning but still shows genuinely portless ones. Remove refused containers
+  with `tools/testenv --instance NAME down --rm` (or `prune` when stopped);
+  port validation does not block `down`, `down --rm`, or `prune`, so unsafe
+  orphans remain cleanable.
+
+### 8.3 Pool cap, status, and cleanup
+
+At most **3 managed test instances** (default + named) may be running at
+once. Starting a new or stopped instance above the cap is refused with a
+message naming the cap and override:
+
+```sh
+AGLOG_TEST_MAX_INSTANCES=5 tools/testenv --instance review-c up
+```
+
+`AGLOG_TEST_MAX_INSTANCES` must be a positive integer. An instance that is
+already running stays usable even if the cap has since been reached. The
+cap is soft: simultaneous `up` races are not locked, so parallel workers
+should still coordinate their instance count.
+
+`tools/testenv status` prints live `:6363` health first, then the default
+`:6364` test endpoint and every managed named instance (including stopped and
+portless ones), followed by DB inventories. It is global: `--instance` does
+not filter it, so use plain `tools/testenv status`. Portless managed named
+containers appear with a `(no published port)` placeholder so the running
+count used by the cap matches what status shows. A test container whose
+published port is 6363 (or otherwise invalid) is never presented as a test
+target; status skips it and prints a stderr warning with a cleanup command.
+Non-test containers such as the live `terminusdb` container are excluded from
+the managed list. Live inspection here is read-only HTTP health/inventory; no
+lifecycle command targets the live container.
+
+Only **running managed** containers are HTTP-probed. A stopped or absent
+instance is reported as `down` / `(not running)` without sending `/api/info`
+or `/api/db/admin`, so a stopped instance's configured port cannot direct
+authenticated requests to an unrelated service that has since reused it.
+The managed list requires `io.aglog.testenv=managed` with the instance label
+implied by the container name (`default` for `terminusdb-test`, `NAME` for
+`terminusdb-test-NAME`), or a genuinely unlabeled pre-label orphan under the
+reserved prefix. Explicit non-managed labels and inconsistent instance
+metadata are excluded from status, prune, cap, and managed-collision
+accounting; the all-container publisher check still prevents port collisions.
+
+Clean up workers so stopped containers do not accumulate:
+
+- `tools/testenv --instance NAME down` — stop one instance
+- `tools/testenv --instance NAME down --rm` — remove one instance
+- `tools/testenv down --rm` — remove the default test container
+- `tools/testenv prune` — remove every stopped managed test container;
+  running instances and the live `terminusdb` container are left alone.
+  `prune` is global: `--instance` and `AGLOG_TEST_INSTANCE` are rejected with
+  an error instead of silently pruning every stopped managed container.
+
+### 8.4 Self-test (no containers required)
+
+`tools/testenv` needs POSIX shell utilities, `podman`, and `curl`.
+`status`/`show` additionally need `python3` for DB inventory; host-listener
+probing uses `lsof` when available, otherwise `ss`. The self-test puts fake
+`podman`, `curl`, and `lsof` first in `PATH` and keeps state in a temporary
+directory. It uses the real `python3` for `status`/`show`, but never invokes
+the real container engine or network:
+
+```sh
+sh -n tools/testenv
+sh -n tools/testenv-selftest
+sh tools/testenv-selftest     # or: make test-testenv
+```
+
+Coverage: default command/compose compatibility, deterministic name/port
+derivation (including collision probing), explicit ports and env equivalents,
+managed-port collision refusal, host-listener and non-test-publisher
+collisions (including inclusive host port ranges and IPv6), port/name
+validation (including 6363), refusal of existing named/orphan containers with
+missing/invalid/live ports, every-binding validation for running and stopped
+containers (safe-first/6363-second, malformed-second, ambiguous distinct
+ports, repeated IPv4/IPv6 ports), safe labels with no publisher or an actual
+6363 publisher, label/actual port mismatches, IPv6 publisher parsing,
+restarting a stopped instance from its configured binding, `run` refusing to
+export or curl an unsafe endpoint, non-test and explicitly non-managed
+container exclusion from status/prune/cap/collision, portless status/cap
+accounting, default-inclusive cap + override, status probing only running
+managed containers (never stopped/absent ports), `run`'s `AGLOG_URL`,
+status/prune/`down --rm`, prune rejecting CLI/environment instance selection,
+and assertions that no podman command targets `terminusdb` or publishes host
+port 6363. `make test` runs this self-test before the Go suite.
 
 ## 9. Project identity & structure (migration 005)
 

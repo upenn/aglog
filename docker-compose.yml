@@ -50,6 +50,12 @@ services:
     # Validated here BEFORE any live-stack upgrade (runbook §5/§6).
     image: terminusdb/terminusdb-server:v12.1.0-rc5
     container_name: terminusdb-test
+    labels:
+      # Managed-instance metadata; tools/testenv uses the same labels on
+      # named containers it creates directly with `podman run`.
+      io.aglog.testenv: managed
+      io.aglog.testenv.instance: default
+      io.aglog.testenv.port: "6364"
     restart: "no"
     ports:
       - "127.0.0.1:6364:6363"    # localhost only, test instance

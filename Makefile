@@ -4,8 +4,11 @@ PREFIX  ?= /usr/local/bin
 build:
 	go build -o $(BINARY) .
 
-test:
+test: test-testenv
 	go test ./... -v
+
+test-testenv:
+	sh tools/testenv-selftest
 
 vet:
 	go vet ./...
@@ -13,4 +16,4 @@ vet:
 install: build
 	install -m 0755 $(BINARY) $(PREFIX)/$(BINARY)
 
-.PHONY: build test vet install
+.PHONY: build test test-testenv vet install
