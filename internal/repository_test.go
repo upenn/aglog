@@ -33,8 +33,8 @@ func TestSchemaRepositoryClassDocs(t *testing.T) {
 			classes++
 		}
 	}
-	if classes != 12 {
-		t.Fatalf("schema must carry 12 classes (10 + migration 005's NameEntry + migration 006's IdentityEntry), got %d", classes)
+	if classes != 16 {
+		t.Fatalf("schema must carry 16 classes (12 + migration 008's Provider/Model/ModelUsage/AgentHarness), got %d", classes)
 	}
 
 	repo := findClass(t, docs, "Repository")
@@ -113,8 +113,8 @@ func TestSchemaRepositoryApplyLive(t *testing.T) {
 			n++
 		}
 	}
-	if n != 12 {
-		t.Fatalf("live schema must have 12 classes (10 + migration 005's NameEntry + migration 006's IdentityEntry), got %d", n)
+	if n != 16 {
+		t.Fatalf("live schema must have 16 classes (12 + migration 008's Provider/Model/ModelUsage/AgentHarness), got %d", n)
 	}
 	var repo map[string]any
 	for _, d := range classes {

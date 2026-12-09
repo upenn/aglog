@@ -879,6 +879,41 @@ func (c *Client) Concepts() ([]Concept, error) { return listAs(c, "Concept", par
 // Artifacts returns every Artifact document, parsed into the typed model.
 func (c *Client) Artifacts() ([]Artifact, error) { return listAs(c, "Artifact", parseArtifact) }
 
+// --- migration 008 typed lists ---------------------------------------------
+
+// ProvidersAt returns every Provider document at ref ("" = head).
+func (c *Client) ProvidersAt(ref string) ([]Provider, error) {
+	return listAsAt(c, "Provider", parseProvider, ref)
+}
+
+// Providers returns every Provider document, parsed into the typed model.
+func (c *Client) Providers() ([]Provider, error) { return c.ProvidersAt("") }
+
+// ModelsAt returns every Model document at ref ("" = head).
+func (c *Client) ModelsAt(ref string) ([]Model, error) {
+	return listAsAt(c, "Model", parseModel, ref)
+}
+
+// Models returns every Model document, parsed into the typed model.
+func (c *Client) Models() ([]Model, error) { return c.ModelsAt("") }
+
+// ModelUsagesAt returns every ModelUsage document at ref ("" = head).
+func (c *Client) ModelUsagesAt(ref string) ([]ModelUsage, error) {
+	return listAsAt(c, "ModelUsage", parseModelUsage, ref)
+}
+
+// ModelUsages returns every ModelUsage document, parsed into the typed model.
+func (c *Client) ModelUsages() ([]ModelUsage, error) { return c.ModelUsagesAt("") }
+
+// AgentHarnessesAt returns every AgentHarness document at ref ("" = head).
+func (c *Client) AgentHarnessesAt(ref string) ([]AgentHarness, error) {
+	return listAsAt(c, "AgentHarness", parseAgentHarness, ref)
+}
+
+// AgentHarnesses returns every AgentHarness document, parsed into the typed
+// model.
+func (c *Client) AgentHarnesses() ([]AgentHarness, error) { return c.AgentHarnessesAt("") }
+
 // --- /api/search plumbing ---
 
 // Search modes understood by /api/search (hybrid combines vector and fts).

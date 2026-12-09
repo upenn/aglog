@@ -54,6 +54,62 @@ func ProjectID(name string) (string, error) {
 	return "Project/" + slug, nil
 }
 
+// --- migration 008 shared-telemetry identities ------------------------------
+//
+// Provider, Model and AgentHarness follow the ProjectID convention: the
+// slug is the stable identity, and a name that normalizes to an empty slug
+// is refused rather than minting a node at a bare prefix.
+
+// ProviderID derives Provider/<provider-slug> from a provider name.
+func ProviderID(name string) (string, error) {
+	slug := Slugify(name)
+	if slug == "" {
+		return "", fmt.Errorf("provider name %q normalizes to an empty slug — a provider needs at least one letter or digit", name)
+	}
+	return "Provider/" + slug, nil
+}
+
+// ModelID derives Model/<provider-slug>/<model-slug> from a provider (its
+// id or declared name) and a model name. The provider reference MUST be the
+// Provider/<provider-slug> node id, so the id fragment is reused when the
+// caller passes a Provider id; a bare provider name is slugged with the
+// same identity normalization.
+func ModelID(provider, modelName string) (string, error) {
+	providerSlug := strings.TrimPrefix(strings.TrimSpace(provider), "Provider/")
+	providerSlug = Slugify(providerSlug)
+	if providerSlug == "" {
+		return "", fmt.Errorf("provider %q normalizes to an empty slug — a model needs a provider with at least one letter or digit", provider)
+	}
+	modelSlug := Slugify(modelName)
+	if modelSlug == "" {
+		return "", fmt.Errorf("model name %q normalizes to an empty slug — a model needs at least one letter or digit", modelName)
+	}
+	return "Model/" + providerSlug + "/" + modelSlug, nil
+}
+
+// AgentHarnessID derives AgentHarness/<harness-slug> from a harness name.
+func AgentHarnessID(name string) (string, error) {
+	slug := Slugify(name)
+	if slug == "" {
+		return "", fmt.Errorf("agent harness name %q normalizes to an empty slug — a harness needs at least one letter or digit", name)
+	}
+	return "AgentHarness/" + slug, nil
+}
+
+// ModelUsageID is the migration-008 backfill's deterministic ModelUsage id:
+// the existing hashID construction over (session id, model id), giving
+// ModelUsage/<16-hex>. Runtime usages do NOT use this — they take the
+// server-minted UuidV7 path (omit @id on insert). Reusing the deterministic
+// id makes a resumed backfill exact and idempotent.
+func ModelUsageID(sessionID, modelID string) string {
+	return hashID("ModelUsage", sessionID, modelID)
+}
+
+// BackfillModelUsageID is an explicit-name alias for ModelUsageID.
+func BackfillModelUsageID(sessionID, modelID string) string {
+	return ModelUsageID(sessionID, modelID)
+}
+
 // --- actor ids (migration 006: identity handles + operated_by tenancy) -------
 //
 // The Actor id scheme encodes tenancy at MINT time:

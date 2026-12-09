@@ -139,8 +139,8 @@ func legacyTestDB(t *testing.T) *Client {
 
 // TestMigrationsOrdered pins the registry: ordered, append-only, complete.
 func TestMigrationsOrdered(t *testing.T) {
-	if len(migrations) < 7 {
-		t.Fatalf("registry must carry migrations 001–007, got %d", len(migrations))
+	if len(migrations) < 8 {
+		t.Fatalf("registry must carry migrations 001–008, got %d", len(migrations))
 	}
 	for i, m := range migrations {
 		if m.ID == "" || m.Description == "" || m.DryRun == nil || m.Apply == nil {
@@ -150,12 +150,12 @@ func TestMigrationsOrdered(t *testing.T) {
 			t.Fatalf("registry out of order: %s before %s", migrations[i-1].ID, m.ID)
 		}
 	}
-	want := []string{"001", "002", "003", "004", "005", "006", "007"}
+	want := []string{"001", "002", "003", "004", "005", "006", "007", "008"}
 	for i, id := range want {
 		if migrations[i].ID != id {
 			t.Fatalf("registry must be %v, got %v", want, []string{
 				migrations[0].ID, migrations[1].ID, migrations[2].ID, migrations[3].ID,
-				migrations[4].ID, migrations[5].ID, migrations[6].ID})
+				migrations[4].ID, migrations[5].ID, migrations[6].ID, migrations[7].ID})
 		}
 	}
 	if _, ok := migrationByID("001"); !ok {
@@ -302,8 +302,8 @@ func TestSchemaActorModelDocs(t *testing.T) {
 			classes++
 		}
 	}
-	if classes != 12 {
-		t.Fatalf("schema must carry 12 classes (Actor renamed + MigrationRecord added + migration 005's NameEntry + migration 006's IdentityEntry), got %d", classes)
+	if classes != 16 {
+		t.Fatalf("schema must carry 16 classes (12 + migration 008's Provider/Model/ModelUsage/AgentHarness), got %d", classes)
 	}
 
 	actor := findClass(t, docs, "Actor")
@@ -496,7 +496,7 @@ func TestMigrationDryRunWritesNothing(t *testing.T) {
 	c := legacyTestDB(t)
 	for _, m := range migrations {
 		if _, err := m.DryRun(c); err != nil {
-			if m.ID == "006" && strings.Contains(err.Error(), "presupposes migration 001") {
+			if (m.ID == "006" || m.ID == "008") && strings.Contains(err.Error(), "presupposes migration") {
 				// 006's native ops target the Actor class (migration
 				// 001's rename): on this pre-001 schema the honest
 				// preview is the precondition error, not a fabricated
@@ -958,10 +958,11 @@ func TestMigration003DryRunSchema(t *testing.T) {
 	expected := make([]map[string]any, 0, len(SchemaDocs()))
 	for _, d := range SchemaDocs() {
 		switch idOf(d) {
-		case "NameEntry", "IdentityEntry":
-			continue // 005's / 006's classes, not 003's
+		case "NameEntry", "IdentityEntry", "Provider", "Model", "ModelUsage", "AgentHarness":
+			continue // 005's / 006's / 008's classes, not 003's
 		case "Actor":
 			delete(d, "operated_by")
+			delete(d, "instance_of")
 		case "Artifact":
 			delete(d, "locator")
 			delete(d, "label")

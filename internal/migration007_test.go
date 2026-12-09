@@ -6,13 +6,31 @@ import (
 	"testing"
 )
 
+// schema008As007Local renders the canonical head schema back to its 007 shape:
+// migration 008's four classes and Actor.instance_of are removed. It is the
+// realistic 007 starting/ending point for migration-007 tests now that head
+// carries 008.
+func schema008As007Local(t *testing.T) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, d := range SchemaDocs() {
+		switch idOf(d) {
+		case "Provider", "Model", "ModelUsage", "AgentHarness":
+			continue
+		case "Actor":
+			delete(d, "instance_of")
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 // schema007As006 renders the canonical head schema back to its 006 shape:
-// the legacy Artifact.path (007 renames it) and no migration-007 properties.
-// It is the realistic starting point for migration-007 tests without
-// replaying the whole migration history.
+// the legacy Artifact.path (007 renames it) and no migration-007 or
+// migration-008 properties/classes.
 func schema007As006(t *testing.T) []map[string]any {
 	t.Helper()
-	docs := SchemaDocs()
+	docs := schema008As007Local(t)
 	for _, d := range docs {
 		switch idOf(d) {
 		case "Artifact":
@@ -109,9 +127,9 @@ func TestMigration007FlexibleArtifact(t *testing.T) {
 	if dry.SchemaOperations != 7 {
 		t.Fatalf("schema_operations = %d, want 7 (move + 6 property additions)", dry.SchemaOperations)
 	}
-	if !schemaDocsEqual(dry.PostSchema, SchemaDocs()) {
-		t.Fatalf("dry-run post-schema != SchemaDocs:\n%s\nwant:\n%s",
-			canonicalDocs(dry.PostSchema), canonicalDocs(SchemaDocs()))
+	if !schemaDocsEqual(dry.PostSchema, schema008As007Local(t)) {
+		t.Fatalf("dry-run post-schema != canonical 007:\n%s\nwant:\n%s",
+			canonicalDocs(dry.PostSchema), canonicalDocs(schema008As007Local(t)))
 	}
 
 	if err := m.Apply(c); err != nil {
@@ -147,7 +165,7 @@ func TestMigration007FlexibleArtifact(t *testing.T) {
 	if err := fresh.CreateDB("aglog migration 007 fresh", "fresh head schema"); err != nil {
 		t.Fatal(err)
 	}
-	if err := fresh.ApplySchema(SchemaDocs()); err != nil {
+	if err := fresh.ApplySchema(schema008As007Local(t)); err != nil {
 		t.Fatal(err)
 	}
 	migratedSchema, err := c.ListSchema()
@@ -174,7 +192,7 @@ func isSet(v any, class string) bool {
 // type/cardinality, and a wrong-shape locator/properties schema must
 // neither report migrated nor produce a zero-op plan.
 func TestMigration007CanonicalShapeChecks(t *testing.T) {
-	head := SchemaDocs()
+	head := schema008As007Local(t)
 	if !schemaHas007(head) {
 		t.Fatal("canonical head schema must satisfy schemaHas007")
 	}
@@ -229,7 +247,7 @@ func TestMigration007CanonicalShapeChecks(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := SchemaDocs()
+			schema := schema008As007Local(t)
 			artifact := schemaClass(schema, "Artifact")
 			activity := schemaClass(schema, "Activity")
 			knowledge := schemaClass(schema, "Knowledge")
@@ -304,7 +322,7 @@ func TestVerifyMigration007AppliedDetectsLocatorLoss(t *testing.T) {
 	if err := c.CreateDB("aglog migration 007 locator check", "throwaway"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ApplySchema(SchemaDocs()); err != nil {
+	if err := c.ApplySchema(schema008As007Local(t)); err != nil {
 		t.Fatal(err)
 	}
 	id := ArtifactID("s3://bucket/y")
@@ -386,7 +404,7 @@ func TestMigration007AlreadyStateRequiresAccept(t *testing.T) {
 	if err := c.CreateDB("aglog migration 007 resume", "throwaway"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ApplySchema(SchemaDocs()); err != nil {
+	if err := c.ApplySchema(schema008As007Local(t)); err != nil {
 		t.Fatal(err)
 	}
 	// A migrated artifact (including an empty locator, which the accept
@@ -496,7 +514,7 @@ func TestInitPre007Guard(t *testing.T) {
 // ambiguous — init must refuse rather than let ApplySchema silently choose
 // the canonical locator (and then seed the 007 record).
 func TestInitRefusesBothPathAndLocator(t *testing.T) {
-	schema := SchemaDocs()
+	schema := schema008As007Local(t)
 	schemaClass(schema, "Artifact")["path"] = "xsd:string"
 	c := setupInitGateDB(t, schema)
 	before, err := c.ListSchema()
@@ -515,7 +533,7 @@ func TestInitRefusesBothPathAndLocator(t *testing.T) {
 // TestInitRefusesNeitherPathNorLocator: an Artifact with neither address
 // cannot be migrated by the rename — init must refuse, not overwrite.
 func TestInitRefusesNeitherPathNorLocator(t *testing.T) {
-	schema := SchemaDocs()
+	schema := schema008As007Local(t)
 	delete(schemaClass(schema, "Artifact"), "locator")
 	c := setupInitGateDB(t, schema)
 	before, err := c.ListSchema()
@@ -554,7 +572,7 @@ func TestInitRefusesWrongShape007(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := SchemaDocs()
+			schema := schema008As007Local(t)
 			tc.mutate(schemaClass(schema, "Artifact"))
 			c := setupInitGateDB(t, schema)
 			before, err := c.ListSchema()
@@ -577,7 +595,7 @@ func TestInitRefusesWrongShape007(t *testing.T) {
 // auto-recorded by init; the operator must use the migration's explicit
 // --accept-migrated-state path.
 func TestInitCanonical007NoRecordRequiresAccept(t *testing.T) {
-	c := setupInitGateDB(t, SchemaDocs())
+	c := setupInitGateDB(t, schema008As007Local(t))
 	if _, err := c.Post([]map[string]any{{
 		"@type": "Artifact", "@id": ArtifactID("s3://bucket/resumed"),
 		"locator": "s3://bucket/resumed", "at": nowUTC(),

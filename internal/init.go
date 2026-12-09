@@ -50,6 +50,9 @@ func CmdInit(args []string) error {
 		if err := checkExistingDB007Gate(c, schema); err != nil {
 			return err
 		}
+		if err := checkExistingDB008Gate(c, schema); err != nil {
+			return err
+		}
 	}
 	if err := c.CreateDB("Agent Activity Graph", "Traceable, queryable log of agent work"); err != nil {
 		return err
@@ -138,4 +141,60 @@ func checkExistingDB007Gate(c *Client, schema []map[string]any) error {
 	// schemaHas007 is false should be unreachable, but never let it
 	// fall through to the canonical PUT + seed.
 	return fmt.Errorf("database %s/%s is not at the canonical 007 schema — run `aglog migrate 007` first", c.cfg.Account, c.cfg.DB)
+}
+
+// checkExistingDB008Gate is init's migration-008 honest-resume gate for an
+// EXISTING database. It runs AFTER the 007 gate (which preserves every
+// pre-007/wrong-shape refusal) and returns nil only when applying the
+// canonical head schema and seeding records is safe:
+//
+//   - genuinely empty schema (fresh/empty DB): init may create 008 and seed
+//     the registry, because there is no data to backfill;
+//   - canonical 008 with MigrationRecord/008: ordinary idempotent no-op;
+//   - canonical 007 with its record: REFUSE the init-time upgrade and direct
+//     the operator to `aglog migrate 008` (init must not backfill or seed
+//     008 for work it did not do);
+//   - canonical 008 without its record: REFUSE and direct the operator to
+//     `aglog migrate 008 --accept-migrated-state`; never seed the record.
+//
+// Everything else is refused before ApplySchema/SeedMigrationRecords, so a
+// populated or ambiguous database can never be rubber-stamped.
+func checkExistingDB008Gate(c *Client, schema []map[string]any) error {
+	nonContext := 0
+	for _, d := range schema {
+		if typeOf(d) != "@context" {
+			nonContext++
+		}
+	}
+	if nonContext == 0 {
+		return nil // genuinely fresh/empty: the ordinary create/seed path
+	}
+	if schemaHas008(schema) {
+		_, found, err := c.GetOne("MigrationRecord/008")
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+		return fmt.Errorf("database %s/%s has the canonical 008 schema but no MigrationRecord/008: %w",
+			c.cfg.Account, c.cfg.DB, errMigration008StateUnproven)
+	}
+	// Not canonical 008. The 007 gate has already refused pre-007 and
+	// canonical-007-without-record states, so reaching here with no 007
+	// record is defensive; the normal path is a populated, recorded 007
+	// database that needs the explicit migration.
+	if _, found, err := c.GetOne("MigrationRecord/007"); err != nil {
+		return err
+	} else if !found {
+		return fmt.Errorf("database %s/%s is not at the canonical 007 schema — run `aglog migrate 007` first", c.cfg.Account, c.cfg.DB)
+	}
+	ops, err := migration008OpsFor(schema)
+	if err != nil {
+		return fmt.Errorf("database %s/%s has an unexpected migration-008 schema state — refusing to apply the canonical schema: %w (inspect it, then run `aglog migrate 008`)", c.cfg.Account, c.cfg.DB, err)
+	}
+	if len(ops) > 0 {
+		return fmt.Errorf("database %s/%s is at migration 007; run `aglog migrate 008` first (init must not upgrade a populated database or seed MigrationRecord/008)", c.cfg.Account, c.cfg.DB)
+	}
+	return fmt.Errorf("database %s/%s is not at the canonical 008 schema — run `aglog migrate 008` first", c.cfg.Account, c.cfg.DB)
 }

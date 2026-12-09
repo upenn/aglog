@@ -25,6 +25,10 @@ type Actor struct {
 	// whose context this agent runs in. Empty for humans and tenant-less
 	// agents ("" = the wire omits it).
 	operatedBy string
+	// instanceOf (migration 008) is the AgentHarness this agent actor
+	// runs. Empty for humans and agents without a harness ("" = the wire
+	// omits it). Harness identity is not tenancy.
+	instanceOf string
 }
 
 func (d Actor) ID() string           { return d.id }
@@ -34,11 +38,12 @@ func (d Actor) Description() string  { return d.description }
 func (d Actor) ActorType() string    { return d.actorType }
 func (d Actor) Identities() []string { return d.identities }
 func (d Actor) OperatedBy() string   { return d.operatedBy }
+func (d Actor) InstanceOf() string   { return d.instanceOf }
 
 func parseActor(raw map[string]any) Actor {
 	return Actor{id: str(raw, "@id"), name: str(raw, "name"), description: str(raw, "description"),
 		actorType: str(raw, "actor_type"), identities: idList(raw, "identities"),
-		operatedBy: str(raw, "operated_by")}
+		operatedBy: str(raw, "operated_by"), instanceOf: str(raw, "instance_of")}
 }
 
 // Raw always emits actor_type: provenance (human|agent|automation) is part
@@ -56,6 +61,9 @@ func (d Actor) Raw() map[string]any {
 	}
 	if d.operatedBy != "" {
 		raw["operated_by"] = d.operatedBy
+	}
+	if d.instanceOf != "" {
+		raw["instance_of"] = d.instanceOf
 	}
 	return raw
 }
@@ -184,6 +192,136 @@ func (d IdentityEntry) Raw() map[string]any {
 }
 
 func (d IdentityEntry) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
+
+// --- Provider (migration 008: shared model-serving identity) ---
+
+// Provider is one model-serving provider shared by every model served under
+// its name. Identity is Provider/<slug> (Slugify(name)); endpoint/kind are
+// optional non-secret metadata (credentials are never stored).
+type Provider struct {
+	id, name, endpoint, kind string
+}
+
+func (d Provider) ID() string       { return d.id }
+func (d Provider) Type() string     { return "Provider" }
+func (d Provider) Name() string     { return d.name }
+func (d Provider) Endpoint() string { return d.endpoint }
+func (d Provider) Kind() string     { return d.kind }
+
+func parseProvider(raw map[string]any) Provider {
+	return Provider{id: str(raw, "@id"), name: str(raw, "name"),
+		endpoint: str(raw, "endpoint"), kind: str(raw, "kind")}
+}
+
+func (d Provider) Raw() map[string]any {
+	raw := map[string]any{"@type": "Provider", "@id": d.id, "name": d.name}
+	if d.endpoint != "" {
+		raw["endpoint"] = d.endpoint
+	}
+	if d.kind != "" {
+		raw["kind"] = d.kind
+	}
+	return raw
+}
+
+func (d Provider) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
+
+// --- Model (migration 008: provider+model identity) ---
+
+// Model is one model served by one Provider. Identity is the
+// (provider, model) pair: Model/<provider-slug>/<model-slug>. The same model
+// name under two providers is two nodes.
+type Model struct {
+	id, name, providerID string
+}
+
+func (d Model) ID() string         { return d.id }
+func (d Model) Type() string       { return "Model" }
+func (d Model) Name() string       { return d.name }
+func (d Model) ProviderID() string { return d.providerID }
+
+func parseModel(raw map[string]any) Model {
+	return Model{id: str(raw, "@id"), name: str(raw, "name"), providerID: str(raw, "provider")}
+}
+
+func (d Model) Raw() map[string]any {
+	return map[string]any{"@type": "Model", "@id": d.id, "name": d.name, "provider": d.providerID}
+}
+
+func (d Model) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
+
+// --- ModelUsage (migration 008: one use of one model) ---
+
+// ModelUsage records one use of one Model in one Session, optionally tied to
+// an Activity and carrying provider-specific reasoning/telemetry. Runtime
+// ids are server-minted UuidV7s; the migration backfill uses the
+// deterministic ModelUsageID(session, model). Model/session/at are required;
+// reasoning_level, activity and telemetry are optional (absent when
+// unknown — never invented).
+type ModelUsage struct {
+	id, modelID, sessionID, at string
+	reasoningLevel, activityID string
+	telemetry                  any
+	hasTelemetry               bool
+}
+
+func (d ModelUsage) ID() string             { return d.id }
+func (d ModelUsage) Type() string           { return "ModelUsage" }
+func (d ModelUsage) ModelID() string        { return d.modelID }
+func (d ModelUsage) SessionID() string      { return d.sessionID }
+func (d ModelUsage) At() string             { return d.at }
+func (d ModelUsage) ReasoningLevel() string { return d.reasoningLevel }
+func (d ModelUsage) ActivityID() string     { return d.activityID }
+func (d ModelUsage) Telemetry() any         { return d.telemetry }
+func (d ModelUsage) HasTelemetry() bool     { return d.hasTelemetry || d.telemetry != nil }
+
+func parseModelUsage(raw map[string]any) ModelUsage {
+	telemetry, hasTelemetry := raw["telemetry"]
+	return ModelUsage{id: str(raw, "@id"), modelID: str(raw, "model"),
+		sessionID: str(raw, "session"), at: str(raw, "at"),
+		reasoningLevel: str(raw, "reasoning_level"), activityID: str(raw, "activity"),
+		telemetry: telemetry, hasTelemetry: hasTelemetry}
+}
+
+func (d ModelUsage) Raw() map[string]any {
+	raw := map[string]any{"@type": "ModelUsage", "@id": d.id,
+		"model": d.modelID, "session": d.sessionID, "at": d.at}
+	if d.reasoningLevel != "" {
+		raw["reasoning_level"] = d.reasoningLevel
+	}
+	if d.activityID != "" {
+		raw["activity"] = d.activityID
+	}
+	if d.hasTelemetry || d.telemetry != nil {
+		raw["telemetry"] = d.telemetry
+	}
+	return raw
+}
+
+func (d ModelUsage) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
+
+// --- AgentHarness (migration 008: the agent runtime/harness identity) ---
+
+// AgentHarness is the runtime an agent actor runs (hermes, claude-code, …).
+// Identity is AgentHarness/<slug>; harnesses are shared across humans, not
+// per-user nodes.
+type AgentHarness struct {
+	id, name string
+}
+
+func (d AgentHarness) ID() string   { return d.id }
+func (d AgentHarness) Type() string { return "AgentHarness" }
+func (d AgentHarness) Name() string { return d.name }
+
+func parseAgentHarness(raw map[string]any) AgentHarness {
+	return AgentHarness{id: str(raw, "@id"), name: str(raw, "name")}
+}
+
+func (d AgentHarness) Raw() map[string]any {
+	return map[string]any{"@type": "AgentHarness", "@id": d.id, "name": d.name}
+}
+
+func (d AgentHarness) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
 
 // --- Session ---
 

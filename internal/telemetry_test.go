@@ -24,8 +24,8 @@ func TestSchemaTelemetryFields(t *testing.T) {
 			classes++
 		}
 	}
-	if classes != 12 {
-		t.Fatalf("schema must carry 12 classes (10 + migration 005's NameEntry + migration 006's IdentityEntry), got %d", classes)
+	if classes != 16 {
+		t.Fatalf("schema must carry 16 classes (12 + migration 008's Provider/Model/ModelUsage/AgentHarness), got %d", classes)
 	}
 	sess := findClass(t, docs, "Session")
 	if got := sess["model"]; !isOptional(got, "xsd:string") {

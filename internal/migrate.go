@@ -42,6 +42,10 @@ type MigrationDryRun struct {
 	InstanceOperations int
 	SchemaOperations   int
 	PostSchema         []map[string]any
+	// BackfillPlan is set by migrations that have a data backfill (008).
+	// Dry-run prints it after the post-migration schema; it is nil for
+	// schema-only migrations.
+	BackfillPlan *Migration008Plan
 }
 
 // Migration is one versioned schema migration. The registry below is ordered
@@ -57,6 +61,10 @@ type Migration struct {
 	// same client plus the parsed options; Apply remains the default
 	// (flag-free) behavior used by the registry and tests.
 	ApplyWithOptions func(c *Client, opts MigrationApplyOptions) error
+	// DryRunWithOptions, when non-nil, is the dry-run counterpart for
+	// migrations that expose operator flags (008's --harness). Plain
+	// DryRun remains the flag-free preview used by tests.
+	DryRunWithOptions func(c *Client, opts MigrationApplyOptions) (MigrationDryRun, error)
 }
 
 // MigrationApplyOptions carries operator flags that are only meaningful
@@ -68,6 +76,10 @@ type MigrationApplyOptions struct {
 	// runs only the checks that ARE possible (canonical schema, no legacy
 	// path, locator presence) and must never be the default.
 	AcceptMigratedState bool
+	// HarnessOverrides (migration 008) carries repeatable
+	// --harness Actor/<id>=<name> operator overrides. Parsed/validated
+	// before any write by the migration.
+	HarnessOverrides []string
 }
 
 // migrationOps001 is migration 001's native operation list (the exact shape
@@ -1086,7 +1098,7 @@ var migration007 = Migration{
 }
 
 // migrations is the ordered, append-only registry.
-var migrations = []Migration{migration001, migration002, migration003, migration004, migration005, migration006, migration007}
+var migrations = []Migration{migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008}
 
 // migrationByID resolves one registry entry.
 func migrationByID(id string) (Migration, bool) {
@@ -1143,8 +1155,39 @@ func writeMigrationRecord(c *Client, id, description string) error {
 // already at head — the fresh-init half of the init ≡ migrate-to-head
 // invariant (fresh DBs carry no migration commits, so both paths must write
 // the same records).
+//
+// Migration 008 is special: it is seeded only for a genuinely fresh/empty
+// database whose schema is canonical 008. A populated database with no
+// MigrationRecord/008 must go through `aglog migrate 008` (or
+// --accept-migrated-state), never be rubber-stamped by init's seed path.
+// Both conditions are required (defense in depth): instance-document
+// emptiness alone would let a direct caller on an empty canonical-007
+// database seed 008 for a schema that was never applied. Fresh init still
+// seeds the complete registry because it applies canonical 008 before
+// calling SeedMigrationRecords (zero instance docs + schemaHas008).
 func SeedMigrationRecords(c *Client) error {
+	_, has008, err := c.GetOne("MigrationRecord/008")
+	if err != nil {
+		return err
+	}
+	seed008 := has008
+	if !has008 {
+		docs, err := c.ListAllDocs()
+		if err != nil {
+			return err
+		}
+		if len(docs) == 0 {
+			schema, err := c.ListSchema()
+			if err != nil {
+				return err
+			}
+			seed008 = schemaHas008(schema)
+		}
+	}
 	for _, m := range migrations {
+		if m.ID == "008" && !seed008 {
+			continue
+		}
 		if err := writeMigrationRecord(c, m.ID, m.Description); err != nil {
 			return err
 		}
@@ -1316,7 +1359,7 @@ func EnsureActor(c *Client, name, actorType string) (string, error) {
 // CmdMigrate dispatches `aglog migrate list|<id>`.
 func CmdMigrate(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: aglog migrate list | aglog migrate <id> [--dry-run] [--accept-migrated-state]")
+		return errors.New("usage: aglog migrate list | aglog migrate <id> [--dry-run] [--accept-migrated-state] [--harness Actor/<id>=<name>]")
 	}
 	c := NewClient(LoadConfig())
 	switch args[0] {
@@ -1329,19 +1372,31 @@ func CmdMigrate(args []string) error {
 		// The id is the first argument (flag.Parse stops at the first
 		// positional, so the flags are parsed from the remainder).
 		fs := flag.NewFlagSet("migrate "+args[0], flag.ExitOnError)
-		dryRun := fs.Bool("dry-run", false, "print the engine's operation counts + post-migration schema; write nothing")
+		dryRun := fs.Bool("dry-run", false, "print the engine's operation counts + post-migration schema + backfill plan; write nothing")
 		acceptMigratedState := fs.Bool("accept-migrated-state", false,
-			"migration 007 only: record an already-007 schema with no MigrationRecord after canonical-schema/no-path/locator-presence checks (the pre-migration locator proof is unavailable)")
+			"migrations 007/008: record an already-migrated schema with no MigrationRecord after the checks that are possible (the pre-migration proof is unavailable)")
+		var harnessOverrides []string
+		fs.Func("harness", "migration 008: Actor/<id>=<harness-name> override (repeatable)",
+			func(v string) error {
+				harnessOverrides = append(harnessOverrides, v)
+				return nil
+			})
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return fmt.Errorf("usage: aglog migrate %s [--dry-run] [--accept-migrated-state]", args[0])
+			return fmt.Errorf("usage: aglog migrate %s [--dry-run] [--accept-migrated-state] [--harness Actor/<id>=<name>]", args[0])
 		}
-		if *acceptMigratedState && args[0] != "007" {
-			return errors.New("--accept-migrated-state is only valid for migration 007")
+		if *acceptMigratedState && args[0] != "007" && args[0] != "008" {
+			return errors.New("--accept-migrated-state is only valid for migrations 007 and 008")
 		}
-		return migrateApply(c, args[0], *dryRun, MigrationApplyOptions{AcceptMigratedState: *acceptMigratedState})
+		if len(harnessOverrides) > 0 && args[0] != "008" {
+			return errors.New("--harness is only valid for migration 008")
+		}
+		return migrateApply(c, args[0], *dryRun, MigrationApplyOptions{
+			AcceptMigratedState: *acceptMigratedState,
+			HarnessOverrides:    harnessOverrides,
+		})
 	}
 }
 
@@ -1362,7 +1417,7 @@ func migrateList(c *Client) error {
 }
 
 // migrateApply runs (or previews) one migration. opts carries
-// per-invocation operator flags (only migration 007 uses them today).
+// per-invocation operator flags (007/008 use them today).
 func migrateApply(c *Client, id string, dryRun bool, opts ...MigrationApplyOptions) error {
 	m, ok := migrationByID(id)
 	if !ok {
@@ -1372,8 +1427,18 @@ func migrateApply(c *Client, id string, dryRun bool, opts ...MigrationApplyOptio
 		}
 		return fmt.Errorf("unknown migration %q (known: %s)", id, strings.Join(known, ", "))
 	}
+	var applyOpts MigrationApplyOptions
+	if len(opts) > 0 {
+		applyOpts = opts[0]
+	}
 	if dryRun {
-		res, err := m.DryRun(c)
+		var res MigrationDryRun
+		var err error
+		if m.DryRunWithOptions != nil {
+			res, err = m.DryRunWithOptions(c, applyOpts)
+		} else {
+			res, err = m.DryRun(c)
+		}
 		if err != nil {
 			return err
 		}
@@ -1383,7 +1448,13 @@ func migrateApply(c *Client, id string, dryRun bool, opts ...MigrationApplyOptio
 		fmt.Printf("post-migration schema:\n")
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(res.PostSchema)
+		if err := enc.Encode(res.PostSchema); err != nil {
+			return err
+		}
+		if res.BackfillPlan != nil {
+			fmt.Print(res.BackfillPlan.Report())
+		}
+		return nil
 	}
 	applied, err := AppliedMigrations(c)
 	if err != nil {
@@ -1405,10 +1476,6 @@ func migrateApply(c *Client, id string, dryRun bool, opts ...MigrationApplyOptio
 		if !applied[prev.ID] {
 			return fmt.Errorf("apply migration %s first: %s", prev.ID, prev.Description)
 		}
-	}
-	var applyOpts MigrationApplyOptions
-	if len(opts) > 0 {
-		applyOpts = opts[0]
 	}
 	if m.ApplyWithOptions != nil {
 		if err := m.ApplyWithOptions(c, applyOpts); err != nil {

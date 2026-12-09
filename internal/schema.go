@@ -1,13 +1,12 @@
 package internal
 
 // SchemaDocs is the canonical agentlog schema: the @context document (the
-// store_indices gate for automatic indexing) plus 12 classes — 8 UuidV7-keyed
-// document classes (caller-supplied @id allowed; server mints time-ordered
-// ids when omitted), the Lexical-keyed AglogQuery, Repository and
-// MigrationRecord classes, the UuidV7-keyed NameEntry (migration 005's
-// identity-history entry class) and the UuidV7-keyed IdentityEntry
-// (migration 006's actor identity-handle class). Required Set properties
-// must be present on insert (empty array is legal).
+// store_indices gate for automatic indexing) plus 16 classes — the original
+// 12 classes plus migration 008's four UuidV7-keyed shared-telemetry classes
+// (Provider, Model, ModelUsage, AgentHarness). Caller-supplied @id is allowed
+// on every UuidV7-keyed class (the server mints time-ordered ids when
+// omitted); AglogQuery, Repository and MigrationRecord are Lexical-keyed.
+// Required Set properties must be present on insert (empty array is legal).
 //
 // Actor (Task 18g): the Agent class renamed + generalized. Actor.actor_type
 // is a PLAIN REQUIRED xsd:string — exactly the property shape the native
@@ -72,7 +71,11 @@ func SchemaDocs() []map[string]any {
 			// ≠ "agent X of user B"). Optional (humans and tenant-less
 			// agents carry none); owned agent ids are owner-qualified
 			// (Actor/<owner-slug>/<agent-slug>, normalize.go).
-			"operated_by": opt("Actor")},
+			"operated_by": opt("Actor"),
+			// instance_of (migration 008): the AgentHarness this agent
+			// actor runs. Optional (humans MUST NOT carry it); harness
+			// identity is shared across users, not tenancy.
+			"instance_of": opt("AgentHarness")},
 
 		// IdentityEntry (migration 006): one handle + the context it
 		// belongs to. Deliberately the NameEntry SHAPE (UuidV7 key, a
@@ -224,6 +227,34 @@ func SchemaDocs() []map[string]any {
 			// Commit pinning (Task 18f): the repo state this artifact
 			// captures (locator = path, commit = hash for commit artifacts).
 			"commit": opt("xsd:string")},
+
+		// --- migration 008: shared Provider/Model/AgentHarness + ModelUsage ---
+		//
+		// All four are UuidV7-keyed (caller-supplied deterministic ids are
+		// accepted, the Artifact/NameEntry/IdentityEntry pattern). They are
+		// deliberately UNEMBEDDED thin identifier/telemetry classes (spec
+		// §3.2 embedding coverage): Provider/Model/AgentHarness are shared
+		// identifier nodes, and ModelUsage is a per-use join record whose
+		// telemetry is explicitly unembedded.
+		{"@type": "Class", "@id": "Provider", "@key": key,
+			"name":     "xsd:string",
+			"endpoint": opt("xsd:string"),
+			"kind":     opt("xsd:string")},
+
+		{"@type": "Class", "@id": "Model", "@key": key,
+			"name":     "xsd:string",
+			"provider": "Provider"},
+
+		{"@type": "Class", "@id": "ModelUsage", "@key": key,
+			"model":           "Model",
+			"session":         "Session",
+			"at":              "xsd:dateTime",
+			"reasoning_level": opt("xsd:string"),
+			"activity":        opt("Activity"),
+			"telemetry":       opt("sys:JSON")},
+
+		{"@type": "Class", "@id": "AgentHarness", "@key": key,
+			"name": "xsd:string"},
 
 		// Repository is the first-class repository node (plan Task 18e): the
 		// canonical slug name is the join key (Lexical), so repo@hash string
