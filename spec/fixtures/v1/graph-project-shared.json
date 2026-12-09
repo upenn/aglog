@@ -1,0 +1,365 @@
+{
+  "nodes": [
+    {
+      "id": "Actor/jamie/hermes",
+      "type": "Actor",
+      "label": "hermes",
+      "identities": [
+        {
+          "handle": "glm",
+          "context": "model"
+        }
+      ],
+      "operated_by": "Actor/jamie",
+      "instance_of": "AgentHarness/hermes"
+    },
+    {
+      "id": "Actor/jamie",
+      "type": "Actor",
+      "label": "jamie",
+      "identities": [
+        {
+          "handle": "kj4tbt",
+          "context": "github"
+        }
+      ]
+    },
+    {
+      "id": "Project/xdmod",
+      "type": "Project",
+      "label": "xdmod"
+    },
+    {
+      "id": "Session/s1",
+      "type": "Session",
+      "label": "session 2026-11-29"
+    },
+    {
+      "id": "Session/s2",
+      "type": "Session",
+      "label": "session 2026-11-29"
+    },
+    {
+      "id": "Activity/a1",
+      "type": "Activity",
+      "label": "fix: fixed parser regex"
+    },
+    {
+      "id": "Activity/a2",
+      "type": "Activity",
+      "label": "implement: built csv export of usage"
+    },
+    {
+      "id": "Activity/a3",
+      "type": "Activity",
+      "label": "verify: acceptance smoke: booted the serve tour (re…"
+    },
+    {
+      "id": "Activity/a4",
+      "type": "Activity",
+      "label": "decide: pair review of csv export with jamie (human…"
+    },
+    {
+      "id": "Knowledge/k1",
+      "type": "Knowledge",
+      "label": "ElapsedRaw is seconds"
+    },
+    {
+      "id": "Knowledge/k2",
+      "type": "Knowledge",
+      "label": "sacct Elapsed counts wall-clock seconds"
+    },
+    {
+      "id": "Concept/sacct",
+      "type": "Concept",
+      "label": "sacct"
+    },
+    {
+      "id": "Artifact/report-csv",
+      "type": "Artifact",
+      "label": "report.csv",
+      "kind": "report"
+    },
+    {
+      "id": "Repository/aglog",
+      "type": "Repository",
+      "label": "aglog"
+    },
+    {
+      "id": "Provider/openai",
+      "type": "Provider",
+      "label": "OpenAI"
+    },
+    {
+      "id": "Provider/azure",
+      "type": "Provider",
+      "label": "Azure OpenAI",
+      "kind": "azure",
+      "endpoint": "https://azure.example.com/openai"
+    },
+    {
+      "id": "Model/openai/gpt-4",
+      "type": "Model",
+      "label": "GPT-4",
+      "provider": "Provider/openai"
+    },
+    {
+      "id": "Model/azure/gpt-4",
+      "type": "Model",
+      "label": "GPT-4",
+      "provider": "Provider/azure"
+    },
+    {
+      "id": "ModelUsage/01a25c62-23c1-760b-b791-c4f06562e571",
+      "type": "ModelUsage",
+      "label": "GPT-4",
+      "model": "Model/openai/gpt-4",
+      "session": "Session/s2",
+      "at": "2026-11-29T12:10:00Z",
+      "activity": "Activity/a3",
+      "reasoning_level": "high"
+    },
+    {
+      "id": "ModelUsage/01a25c62-23c1-760b-b791-c4f1971be22c",
+      "type": "ModelUsage",
+      "label": "GPT-4",
+      "model": "Model/openai/gpt-4",
+      "session": "Session/s2",
+      "at": "2026-11-15T09:00:00Z",
+      "reasoning_level": "low"
+    },
+    {
+      "id": "ModelUsage/01a25c62-23c1-760b-b791-c4f294709993",
+      "type": "ModelUsage",
+      "label": "GPT-4",
+      "model": "Model/azure/gpt-4",
+      "session": "Session/s2",
+      "at": "2026-11-29T12:40:00Z"
+    },
+    {
+      "id": "ModelUsage/01a25c62-23c1-760b-b791-c4f395ec991",
+      "type": "ModelUsage",
+      "label": "GPT-4",
+      "model": "Model/openai/gpt-4",
+      "session": "Session/s1",
+      "at": "2026-11-29T10:10:00Z",
+      "activity": "Activity/a1",
+      "reasoning_level": "medium"
+    },
+    {
+      "id": "ModelUsage/cd05000697b285d3",
+      "type": "ModelUsage",
+      "label": "GPT-4",
+      "model": "Model/openai/gpt-4",
+      "session": "Session/s1",
+      "at": "2026-11-29T09:00:00Z"
+    },
+    {
+      "id": "AgentHarness/hermes",
+      "type": "AgentHarness",
+      "label": "hermes"
+    }
+  ],
+  "links": [
+    {
+      "source": "Actor/jamie/hermes",
+      "target": "Actor/jamie",
+      "rel": "operated_by"
+    },
+    {
+      "source": "Actor/jamie/hermes",
+      "target": "AgentHarness/hermes",
+      "rel": "instance_of"
+    },
+    {
+      "source": "Session/s1",
+      "target": "Actor/jamie/hermes",
+      "rel": "actor"
+    },
+    {
+      "source": "Session/s1",
+      "target": "Project/xdmod",
+      "rel": "project"
+    },
+    {
+      "source": "Session/s1",
+      "target": "Repository/aglog",
+      "rel": "repository"
+    },
+    {
+      "source": "Session/s2",
+      "target": "Actor/jamie/hermes",
+      "rel": "actor"
+    },
+    {
+      "source": "Session/s2",
+      "target": "Project/xdmod",
+      "rel": "project"
+    },
+    {
+      "source": "Session/s2",
+      "target": "Session/s1",
+      "rel": "parent"
+    },
+    {
+      "source": "Activity/a1",
+      "target": "Session/s1",
+      "rel": "session"
+    },
+    {
+      "source": "Activity/a1",
+      "target": "Concept/sacct",
+      "rel": "mentions"
+    },
+    {
+      "source": "Activity/a2",
+      "target": "Session/s1",
+      "rel": "session"
+    },
+    {
+      "source": "Activity/a2",
+      "target": "Activity/a1",
+      "rel": "part_of"
+    },
+    {
+      "source": "Activity/a2",
+      "target": "Artifact/report-csv",
+      "rel": "produced"
+    },
+    {
+      "source": "Activity/a2",
+      "target": "Activity/a1",
+      "rel": "related_to"
+    },
+    {
+      "source": "Activity/a3",
+      "target": "Session/s2",
+      "rel": "session"
+    },
+    {
+      "source": "Activity/a3",
+      "target": "Concept/sacct",
+      "rel": "mentions"
+    },
+    {
+      "source": "Activity/a4",
+      "target": "Session/s1",
+      "rel": "session"
+    },
+    {
+      "source": "Activity/a4",
+      "target": "Concept/sacct",
+      "rel": "mentions"
+    },
+    {
+      "source": "Activity/a4",
+      "target": "Artifact/report-csv",
+      "rel": "references"
+    },
+    {
+      "source": "Activity/a4",
+      "target": "Actor/jamie",
+      "rel": "actors"
+    },
+    {
+      "source": "Knowledge/k1",
+      "target": "Activity/a1",
+      "rel": "discovered_in"
+    },
+    {
+      "source": "Knowledge/k2",
+      "target": "Activity/a2",
+      "rel": "discovered_in"
+    },
+    {
+      "source": "Knowledge/k2",
+      "target": "Concept/sacct",
+      "rel": "about"
+    },
+    {
+      "source": "Knowledge/k2",
+      "target": "Knowledge/k1",
+      "rel": "supersedes"
+    },
+    {
+      "source": "Project/xdmod",
+      "target": "Repository/aglog",
+      "rel": "repositories"
+    },
+    {
+      "source": "Artifact/report-csv",
+      "target": "Repository/aglog",
+      "rel": "repository"
+    },
+    {
+      "source": "Model/openai/gpt-4",
+      "target": "Provider/openai",
+      "rel": "provider"
+    },
+    {
+      "source": "Model/azure/gpt-4",
+      "target": "Provider/azure",
+      "rel": "provider"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f06562e571",
+      "target": "Model/openai/gpt-4",
+      "rel": "model"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f06562e571",
+      "target": "Session/s2",
+      "rel": "session"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f06562e571",
+      "target": "Activity/a3",
+      "rel": "activity"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f1971be22c",
+      "target": "Model/openai/gpt-4",
+      "rel": "model"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f1971be22c",
+      "target": "Session/s2",
+      "rel": "session"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f294709993",
+      "target": "Model/azure/gpt-4",
+      "rel": "model"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f294709993",
+      "target": "Session/s2",
+      "rel": "session"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f395ec991",
+      "target": "Model/openai/gpt-4",
+      "rel": "model"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f395ec991",
+      "target": "Session/s1",
+      "rel": "session"
+    },
+    {
+      "source": "ModelUsage/01a25c62-23c1-760b-b791-c4f395ec991",
+      "target": "Activity/a1",
+      "rel": "activity"
+    },
+    {
+      "source": "ModelUsage/cd05000697b285d3",
+      "target": "Model/openai/gpt-4",
+      "rel": "model"
+    },
+    {
+      "source": "ModelUsage/cd05000697b285d3",
+      "target": "Session/s1",
+      "rel": "session"
+    }
+  ]
+}

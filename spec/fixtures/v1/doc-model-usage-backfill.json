@@ -1,0 +1,7 @@
+{
+  "@id": "ModelUsage/cd05000697b285d3",
+  "@type": "ModelUsage",
+  "at": "2026-11-29T09:00:00Z",
+  "model": "Model/openai/gpt-4",
+  "session": "Session/s1"
+}

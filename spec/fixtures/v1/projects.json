@@ -1,5 +1,10 @@
 [
   {
+    "id": "Project/model-eval",
+    "name": "model-eval",
+    "names": []
+  },
+  {
     "id": "Project/xdmod",
     "name": "xdmod",
     "names": [

@@ -6,7 +6,7 @@
       "Concept/sacct"
     ],
     "actors": [
-      "Actor/hermes"
+      "Actor/jamie/hermes"
     ],
     "at": "2026-11-29T11:30:00Z",
     "discovered_in": "Activity/a2",
@@ -18,7 +18,7 @@
     "@id": "Knowledge/k1",
     "@type": "Knowledge",
     "actors": [
-      "Actor/hermes"
+      "Actor/jamie/hermes"
     ],
     "at": "2026-11-29T10:05:00Z",
     "discovered_in": "Activity/a1",

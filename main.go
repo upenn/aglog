@@ -69,6 +69,13 @@ Usage:
                                                  actor to the designated human
                                                  (the migration-006 adoption as a
                                                  re-runnable operator command)
+  aglog actor remint --from Actor/<slug>
+                                                 --to Actor/<owner-slug>/<agent-slug>
+                                                 [--dry-run]  re-mint one agent
+                                                 actor to the owner-qualified id;
+                                                 external references and old
+                                                 commit-pinned reads retain the
+                                                 old id (MCP tool: aglog_actor_remint)
   aglog backfill-comentions [--dry-run]           re-derive Project↔Project co_mention edges
                                                  from historical mentions (idempotent)
   aglog context "query" [--count N]

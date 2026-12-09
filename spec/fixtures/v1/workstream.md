@@ -7,8 +7,8 @@ _2 session(s), 4 activities, 2 lesson(s) — generated 2026-11-30T12:00:00Z
 
 | Started | Actor | Summary |
 |---|---|---|
-| 2026-11-29T09:00:00Z | Actor/hermes | debugging |
-| 2026-11-29T12:00:00Z | Actor/hermes | serve tour subagent |
+| 2026-11-29T09:00:00Z | Actor/jamie/hermes | debugging |
+| 2026-11-29T12:00:00Z | Actor/jamie/hermes | serve tour subagent |
 
 ## Timeline
 

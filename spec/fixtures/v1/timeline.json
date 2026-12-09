@@ -15,8 +15,10 @@
     {
       "@id": "Session/s1",
       "@type": "Session",
-      "actor": "Actor/hermes",
+      "actor": "Actor/jamie/hermes",
+      "model": "GPT-4",
       "project": "Project/xdmod",
+      "provider": "OpenAI",
       "repository": "Repository/aglog",
       "started_at": "2026-11-29T09:00:00Z",
       "summary": "debugging"
@@ -24,7 +26,7 @@
     {
       "@id": "Session/s2",
       "@type": "Session",
-      "actor": "Actor/hermes",
+      "actor": "Actor/jamie/hermes",
       "parent": "Session/s1",
       "project": "Project/xdmod",
       "started_at": "2026-11-29T12:00:00Z",
@@ -36,7 +38,7 @@
       "@id": "Activity/a1",
       "@type": "Activity",
       "actors": [
-        "Actor/hermes"
+        "Actor/jamie/hermes"
       ],
       "at": "2026-11-29T10:00:00Z",
       "kind": "fix",
@@ -53,7 +55,7 @@
       "@id": "Activity/a2",
       "@type": "Activity",
       "actors": [
-        "Actor/hermes"
+        "Actor/jamie/hermes"
       ],
       "at": "2026-11-29T11:00:00Z",
       "kind": "implement",
@@ -73,7 +75,7 @@
       "@id": "Activity/a3",
       "@type": "Activity",
       "actors": [
-        "Actor/hermes"
+        "Actor/jamie/hermes"
       ],
       "at": "2026-11-29T12:30:00Z",
       "kind": "verify",
@@ -98,6 +100,9 @@
       ],
       "outcome": "ok",
       "produced": [],
+      "references": [
+        "Artifact/report-csv"
+      ],
       "related_to": [],
       "session": "Session/s1",
       "summary": "pair review of csv export with jamie (human co-author)"

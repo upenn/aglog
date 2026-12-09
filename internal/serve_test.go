@@ -436,10 +436,13 @@ func TestServeLinkBodyLimit(t *testing.T) {
 
 // fixtureFiles is the §3.3 fixture inventory, in inventory-table order.
 var fixtureFiles = []string{
-	"meta.json", "revisions.json", "graph.json", "graph-empty.json", "doc.json", "projects.json",
+	"meta.json", "revisions.json", "graph.json", "graph-empty.json",
+	"graph-project-shared.json", "graph-days-window.json", "doc.json",
+	"doc-model-usage.json", "doc-model-usage-2.json", "doc-model-usage-backfill.json",
+	"doc-provider-backfill.json", "projects.json",
 	"knowledge.json", "timeline.json", "workstream.md", "review.json", "cluster.json", "link.json",
 	"error-not-found.json", "error-bad-request.json", "error-unauthorized.json",
-	"error-predicate-not-allowed.json",
+	"error-predicate-not-allowed.json", "error-invalid-subject.json",
 }
 
 // fixtureCorpusDocs is the §3.3 conformance corpus: the in-memory document
@@ -461,6 +464,41 @@ type fixtureCorpusDocs struct {
 	// identities reference (migration 006 — /graph materializes them into
 	// the Actor nodes).
 	identityEntries []IdentityEntry
+	// Migration 008 (spec §3.3 corpus expectations): the shared
+	// Provider/Model/AgentHarness nodes and the per-use ModelUsage records
+	// over the two-humans/two-projects corpus.
+	providers      []Provider
+	models         []Model
+	modelUsages    []ModelUsage
+	agentHarnesses []AgentHarness
+}
+
+// Runtime ModelUsage fixture ids are real server-minted UuidV7s captured
+// from the reference instance — the runtime shape the §3.2 contract
+// describes (never the backfill's deterministic 16-hex).
+const (
+	fixtureUsageRuntimeHighID = "ModelUsage/01a25c62-23c1-760b-b791-c4f06562e571"
+	fixtureUsageRuntimeLowID  = "ModelUsage/01a25c62-23c1-760b-b791-c4f1971be22c"
+	fixtureUsageAzureID       = "ModelUsage/01a25c62-23c1-760b-b791-c4f294709993"
+	fixtureUsageActOldID      = "ModelUsage/01a25c62-23c1-760b-b791-c4f395ec991"
+	fixtureUsagePairOneID     = "ModelUsage/01a25c62-23c1-760b-b791-c4f401581e80"
+	fixtureUsagePairTwoID     = "ModelUsage/01a25c62-23c1-760b-b791-c4f57335f1e0"
+)
+
+// fixtureBackfillUsageID is the deterministic backfill id for s1's legacy
+// (OpenAI, GPT-4) pair — ModelUsageID(Session/s1, Model/openai/gpt-4), the
+// same construction the production backfill uses.
+func fixtureBackfillUsageID() string {
+	return ModelUsageID("Session/s1", "Model/openai/gpt-4")
+}
+
+// fixtureCorpusExtras wraps the corpus's migration-008 documents for
+// BuildGraph's typed extras parameter (no raw map handling).
+func fixtureCorpusExtras(corpus fixtureCorpusDocs) GraphExtra {
+	return GraphExtra{
+		Providers: corpus.providers, Models: corpus.models,
+		ModelUsages: corpus.modelUsages, AgentHarnesses: corpus.agentHarnesses,
+	}
 }
 
 // fixtureCorpus builds the conformance corpus (verbatim the set the
@@ -468,37 +506,63 @@ type fixtureCorpusDocs struct {
 // the spec amendment each row exercises).
 func fixtureCorpus() fixtureCorpusDocs {
 	return fixtureCorpusDocs{
+		nameEntries: []NameEntry{parseNameEntry(map[string]any{"@id": "NameEntry/xdmod-prior",
+			"name": "XDMoD Usage Portal", "valid_from": "2026-11-01T09:00:00Z",
+			"valid_to": "2026-11-20T09:00:00Z"})},
 		projects: []Project{parseProject(map[string]any{"@id": "Project/xdmod", "name": "xdmod",
 			"description": "portal", "repositories": []any{"Repository/aglog"},
 			// Migration 005: the project's names-history reference — the
 			// pre-portal name with its closed validity interval
 			// (/projects materializes the entry; the current name is the
 			// live `name` label, history entries are PAST names only).
-			"names": []any{"NameEntry/xdmod-prior"}})},
-		nameEntries: []NameEntry{parseNameEntry(map[string]any{"@id": "NameEntry/xdmod-prior",
-			"name": "XDMoD Usage Portal", "valid_from": "2026-11-01T09:00:00Z",
-			"valid_to": "2026-11-20T09:00:00Z"})},
-		sessions: []Session{parseSession(map[string]any{"@id": "Session/s1", "actor": "Actor/hermes",
-			"project": "Project/xdmod", "started_at": "2026-11-29T09:00:00Z", "summary": "debugging",
-			"repository": "Repository/aglog"}),
+			"names": []any{"NameEntry/xdmod-prior"}}),
+			// Migration 008 (§3.3): the second human's project. The stored
+			// co_mention edge is canonical (smaller id is the source) and
+			// exercises the 13th link.rel in the All-Projects fixture; the
+			// project-scoped fixture proves it is suppressed when the other
+			// endpoint falls out of scope (the no-dangling invariant).
+			parseProject(map[string]any{"@id": "Project/model-eval", "name": "model-eval",
+				"description": "shared-provider agent benchmark",
+				"co_mention":  []any{"Project/xdmod"}})},
+		sessions: []Session{
+			// s1 predates migration 008: its session start wrote the legacy
+			// telemetry strings only, and the 008 backfill derived
+			// Provider/openai + Model/openai/gpt-4 + the deterministic
+			// session-level usage (doc-model-usage-backfill.json /
+			// doc-provider-backfill.json). The legacy strings stay exactly
+			// as session start wrote them (FR-21 legacy telemetry).
+			parseSession(map[string]any{"@id": "Session/s1", "actor": "Actor/jamie/hermes",
+				"project": "Project/xdmod", "started_at": "2026-11-29T09:00:00Z", "summary": "debugging",
+				"repository": "Repository/aglog", "provider": "OpenAI", "model": "GPT-4"}),
 			// s2 exercises the 13th link.rel (spec §3.2 amendment): the
-			// Session→Session delegation edge — s2 was parented by s1.
-			parseSession(map[string]any{"@id": "Session/s2", "actor": "Actor/hermes",
+			// Session→Session delegation edge — s2 was parented by s1. It is
+			// also the migration-008 multi-model session: gpt-4@openai at two
+			// reasoning levels plus gpt-4@azure (the same model name under a
+			// second provider).
+			parseSession(map[string]any{"@id": "Session/s2", "actor": "Actor/jamie/hermes",
 				"project": "Project/xdmod", "started_at": "2026-11-29T12:00:00Z",
-				"summary": "serve tour subagent", "parent": "Session/s1"})},
+				"summary": "serve tour subagent", "parent": "Session/s1"}),
+			// Migration 008: maria's agent's session in the second project —
+			// a post-008 session start with no model/provider supplied, so
+			// it pins the legacy-strings-absent shape; the identical-use pair
+			// below references it.
+			parseSession(map[string]any{"@id": "Session/s3", "actor": "Actor/maria/hermes",
+				"project": "Project/model-eval", "started_at": "2026-11-29T14:00:00Z",
+				"summary": "gpt-4 eval run"}),
+		},
 		activities: []Activity{
 			// Task 18g: every activity carries its actors set explicitly
 			// (actors = the session's primary actor by default).
 			parseActivity(map[string]any{"@id": "Activity/a1", "kind": "fix",
 				"summary": "fixed parser regex", "at": "2026-11-29T10:00:00Z", "session": "Session/s1",
-				"mentions": []any{"Concept/sacct"}, "produced": []any{}, "actors": []any{"Actor/hermes"},
+				"mentions": []any{"Concept/sacct"}, "produced": []any{}, "actors": []any{"Actor/jamie/hermes"},
 				"outcome": "ok"}),
 			// a2 exercises the produced/part_of/related_to edge family.
 			parseActivity(map[string]any{"@id": "Activity/a2", "kind": "implement",
 				"summary": "built csv export of usage", "at": "2026-11-29T11:00:00Z", "session": "Session/s1",
 				"part_of": "Activity/a1", "mentions": []any{},
 				"produced": []any{"Artifact/report-csv"}, "related_to": []any{"Activity/a1"},
-				"actors": []any{"Actor/hermes"}, "outcome": "ok"}),
+				"actors": []any{"Actor/jamie/hermes"}, "outcome": "ok"}),
 			// a3 is the outcome-less demo row (spec §8 amendment): clearly
 			// labeled residue, NO outcome — the corpus must exercise the 5th
 			// review kind, activity_without_outcome. It carries a mention so
@@ -507,18 +571,21 @@ func fixtureCorpus() fixtureCorpusDocs {
 				"summary": "acceptance smoke: booted the serve tour (residue — no outcome recorded)",
 				"at":      "2026-11-29T12:30:00Z", "session": "Session/s2",
 				"mentions": []any{"Concept/sacct"}, "produced": []any{}, "related_to": []any{},
-				"actors": []any{"Actor/hermes"}}),
+				"actors": []any{"Actor/jamie/hermes"}}),
 			// a4 exercises the actor model (Task 18g): a DEVIATING activity —
-			// its actor is the human jamie, not the session primary hermes, so
+			// its actor is the human jamie, not the session primary, so
 			// the graph payload carries the deviation edge (Activity--actors-->
 			// Actor/jamie). It carries an outcome AND a mention so review.json
 			// regenerates with unchanged findings (the 18f data-complete-corpus
-			// rule).
+			// rule). Migration 007: its references edge (Activity→Artifact, the
+			// 17th link.rel) points at the corpus artifact — the external
+			// object this activity is about.
 			parseActivity(map[string]any{"@id": "Activity/a4", "kind": "decide",
 				"summary": "pair review of csv export with jamie (human co-author)",
 				"at":      "2026-11-29T13:00:00Z", "session": "Session/s1",
 				"mentions": []any{"Concept/sacct"}, "produced": []any{},
-				"actors": []any{"Actor/jamie"}, "outcome": "ok"}),
+				"references": []any{"Artifact/report-csv"},
+				"actors":     []any{"Actor/jamie"}, "outcome": "ok"}),
 		},
 		knowledge: []Knowledge{
 			parseKnowledge(map[string]any{"@id": "Knowledge/k1",
@@ -531,20 +598,28 @@ func fixtureCorpus() fixtureCorpusDocs {
 				"supersedes": "Knowledge/k1"}),
 		},
 		concepts: []Concept{parseConcept(map[string]any{"@id": "Concept/sacct", "label": "sacct"})},
-		// Task 18g: the corpus carries a human Actor alongside the AI primary —
+		// Task 18g: the corpus carries human Actors alongside the AI primary —
 		// actor_type exercises the type vocabulary and the deviation edge.
 		// Migration 006 adds the identity/tenancy wire: hermes is jamie's
-		// agent (operated_by → the human, the 16th link.rel) and both
-		// actors carry identity handles — the fixture pins the /graph node
-		// payload the client inspector renders (handle+context, the owner
-		// edge) without touching the cluster vectors (identity entries
-		// are not nodes; the operated_by link is invisible to the kNN
-		// stubs).
+		// agent (operated_by → the human, the 16th link.rel) and the actors
+		// carry identity handles — the fixture pins the /graph node payload
+		// the client inspector renders (handle+context, the owner edge)
+		// without touching the cluster vectors (identity entries are not
+		// nodes; the operated_by link is invisible to the kNN stubs).
+		// Migration 008: the agent carries the OWNER-QUALIFIED post-remint id
+		// (the §3.2 re-mint example) plus instance_of → the shared
+		// AgentHarness/hermes; maria is the second human — deliberately
+		// identity-less, pinning the identities-omitted wire shape — with
+		// her own owner-qualified hermes agent sharing that harness.
 		actors: []Actor{
-			parseActor(map[string]any{"@id": "Actor/hermes", "name": "hermes", "actor_type": "agent",
-				"identities": []any{"IdentityEntry/hermes-glm"}, "operated_by": "Actor/jamie"}),
+			parseActor(map[string]any{"@id": "Actor/jamie/hermes", "name": "hermes", "actor_type": "agent",
+				"identities": []any{"IdentityEntry/hermes-glm"}, "operated_by": "Actor/jamie",
+				"instance_of": "AgentHarness/hermes"}),
 			parseActor(map[string]any{"@id": "Actor/jamie", "name": "jamie", "actor_type": "human",
 				"identities": []any{"IdentityEntry/jamie-github"}}),
+			parseActor(map[string]any{"@id": "Actor/maria", "name": "maria", "actor_type": "human"}),
+			parseActor(map[string]any{"@id": "Actor/maria/hermes", "name": "hermes", "actor_type": "agent",
+				"operated_by": "Actor/maria", "instance_of": "AgentHarness/hermes"}),
 		},
 		identityEntries: []IdentityEntry{
 			parseIdentityEntry(map[string]any{"@id": "IdentityEntry/hermes-glm",
@@ -561,6 +636,84 @@ func fixtureCorpus() fixtureCorpusDocs {
 		// session.repository, artifact.repository).
 		repositories: []Repository{parseRepository(map[string]any{"@id": "Repository/aglog",
 			"name": "aglog", "remote": "https://example.com/aglog.git"})},
+		// --- Migration 008 (spec §3.3 corpus expectations) ---------------
+		// Two humans share one Provider/Model and one AgentHarness while
+		// retaining distinct ModelUsage records; the same model name lives
+		// under two providers; one Provider, one Model and one AgentHarness
+		// stay unlinked globals; one legacy pair was backfilled by the real
+		// migration (honest absence of every unknown).
+		providers: []Provider{
+			// The backfill-created provider from s1's legacy "OpenAI"
+			// spelling: display name only — endpoint/kind stay honestly
+			// absent (doc-provider-backfill.json).
+			parseProvider(map[string]any{"@id": "Provider/openai", "name": "OpenAI"}),
+			// A runtime-created provider carrying endpoint+kind (pins the
+			// graph node payload the inspector renders, FR-21).
+			parseProvider(map[string]any{"@id": "Provider/azure", "name": "Azure OpenAI",
+				"endpoint": "https://azure.example.com/openai", "kind": "azure"}),
+			// Unlinked global: globally discoverable in All-Projects,
+			// excluded from project scopes until an in-scope usage reaches
+			// it.
+			parseProvider(map[string]any{"@id": "Provider/together", "name": "Together AI"}),
+		},
+		models: []Model{
+			// Backfill-created from s1's legacy (OpenAI, GPT-4) pair.
+			parseModel(map[string]any{"@id": "Model/openai/gpt-4", "name": "GPT-4",
+				"provider": "Provider/openai"}),
+			// The SAME model name under a second provider: a distinct node
+			// with its own provider edge — the (provider, model) pair is
+			// the identity, so identical names never collide.
+			parseModel(map[string]any{"@id": "Model/azure/gpt-4", "name": "GPT-4",
+				"provider": "Provider/azure"}),
+			// Unlinked global model (no usage references it).
+			parseModel(map[string]any{"@id": "Model/together/llama-4", "name": "llama-4",
+				"provider": "Provider/together"}),
+		},
+		modelUsages: []ModelUsage{
+			// Runtime usage of gpt-4@openai at reasoning "high", activity-
+			// linked to the in-window a3 and carrying telemetry —
+			// doc-model-usage.json (the s2 multi-model session's first use).
+			parseModelUsage(map[string]any{"@id": fixtureUsageRuntimeHighID, "model": "Model/openai/gpt-4",
+				"session": "Session/s2", "at": "2026-11-29T12:10:00Z", "reasoning_level": "high",
+				"activity":  "Activity/a3",
+				"telemetry": map[string]any{"prompt_tokens": 128, "completion_tokens": 307, "latency_ms": 4211}}),
+			// The SAME model at reasoning "low" (doc-model-usage-2.json) —
+			// session-level with an `at` far outside the days=1 fixture
+			// window, pinning that ModelUsage.at itself is never windowed.
+			parseModelUsage(map[string]any{"@id": fixtureUsageRuntimeLowID, "model": "Model/openai/gpt-4",
+				"session": "Session/s2", "at": "2026-11-15T09:00:00Z", "reasoning_level": "low"}),
+			// The second model on s2 — the multi-model session.
+			parseModelUsage(map[string]any{"@id": fixtureUsageAzureID, "model": "Model/azure/gpt-4",
+				"session": "Session/s2", "at": "2026-11-29T12:40:00Z"}),
+			// Activity-linked usage on an activity OUTSIDE the days=1
+			// fixture window: the days fixture proves it disappears with
+			// its activity while session-level usages stay.
+			parseModelUsage(map[string]any{"@id": fixtureUsageActOldID, "model": "Model/openai/gpt-4",
+				"session": "Session/s1", "at": "2026-11-29T10:10:00Z", "reasoning_level": "medium",
+				"activity": "Activity/a1"}),
+			// Two runtime usages with IDENTICAL provider/model/session/
+			// reasoning/at values and distinct server-minted ids — per-use
+			// records are never deduped (maria's session in the second
+			// project, sharing the openai/gpt-4 model).
+			parseModelUsage(map[string]any{"@id": fixtureUsagePairOneID, "model": "Model/openai/gpt-4",
+				"session": "Session/s3", "at": "2026-11-29T14:05:00Z", "reasoning_level": "high"}),
+			parseModelUsage(map[string]any{"@id": fixtureUsagePairTwoID, "model": "Model/openai/gpt-4",
+				"session": "Session/s3", "at": "2026-11-29T14:05:00Z", "reasoning_level": "high"}),
+			// The BACKFILLED legacy usage from s1's telemetry strings: the
+			// deterministic ModelUsageID id, at = Session.started_at (never
+			// migration time), and reasoning/activity/telemetry honestly
+			// absent (doc-model-usage-backfill.json).
+			parseModelUsage(map[string]any{"@id": ModelUsageID("Session/s1", "Model/openai/gpt-4"),
+				"model": "Model/openai/gpt-4", "session": "Session/s1", "at": "2026-11-29T09:00:00Z"}),
+		},
+		agentHarnesses: []AgentHarness{
+			// The harness both owner-qualified hermes agents run — the
+			// shared node the 008 harness backfill derived from the agents'
+			// last actor-id segment.
+			parseAgentHarness(map[string]any{"@id": "AgentHarness/hermes", "name": "hermes"}),
+			// Unlinked global harness (no in-scope actor reaches it).
+			parseAgentHarness(map[string]any{"@id": "AgentHarness/claude-code", "name": "claude-code"}),
+		},
 	}
 }
 
@@ -571,24 +724,33 @@ func fixtureCorpusGraph(t *testing.T) GraphJSON {
 	t.Helper()
 	corpus := fixtureCorpus()
 	return BuildGraph(corpus.actors, corpus.projects, corpus.sessions, corpus.activities,
-		corpus.knowledge, corpus.concepts, corpus.artifacts, corpus.repositories, corpus.identityEntries)
+		corpus.knowledge, corpus.concepts, corpus.artifacts, corpus.repositories,
+		corpus.identityEntries, fixtureCorpusExtras(corpus))
 }
 
 // seedFixtureCorpus posts the conformance corpus in dependency order:
 // referenced documents precede their referrers, and owned actors follow
-// their owners. Shared by the /knowledge and /timeline live-vs-fixture
-// conformance tests.
+// their owners. The migration-008 documents ride along (harnesses before
+// the actors that reference them via instance_of; providers before models
+// before usages). Shared by the /knowledge, /timeline and /graph
+// live-vs-fixture conformance tests.
 func seedFixtureCorpus(t *testing.T, c *Client) {
 	t.Helper()
 	corpus := fixtureCorpus()
 	docs := make([]map[string]any, 0, len(corpus.actors)+len(corpus.identityEntries)+
 		len(corpus.repositories)+len(corpus.nameEntries)+len(corpus.projects)+
 		len(corpus.concepts)+len(corpus.sessions)+len(corpus.activities)+
-		len(corpus.artifacts)+len(corpus.knowledge))
+		len(corpus.artifacts)+len(corpus.knowledge)+
+		len(corpus.agentHarnesses)+len(corpus.providers)+len(corpus.models)+len(corpus.modelUsages))
 	for _, e := range corpus.identityEntries {
 		docs = append(docs, e.Raw())
 	}
-	// Actors with no operated_by owner first (hermes references jamie).
+	// AgentHarness documents precede the actors that reference them
+	// through Actor.instance_of (migration 008).
+	for _, h := range corpus.agentHarnesses {
+		docs = append(docs, h.Raw())
+	}
+	// Actors with no operated_by owner first (jamie/hermes references jamie).
 	for _, a := range corpus.actors {
 		if a.OperatedBy() == "" {
 			docs = append(docs, a.Raw())
@@ -611,6 +773,14 @@ func seedFixtureCorpus(t *testing.T, c *Client) {
 	for _, c := range corpus.concepts {
 		docs = append(docs, c.Raw())
 	}
+	// Migration 008: providers precede models (Model.provider), and both
+	// precede the usages that reference the models.
+	for _, p := range corpus.providers {
+		docs = append(docs, p.Raw())
+	}
+	for _, m := range corpus.models {
+		docs = append(docs, m.Raw())
+	}
 	for _, s := range corpus.sessions {
 		docs = append(docs, s.Raw())
 	}
@@ -619,6 +789,9 @@ func seedFixtureCorpus(t *testing.T, c *Client) {
 	}
 	for _, a := range corpus.activities {
 		docs = append(docs, a.Raw())
+	}
+	for _, u := range corpus.modelUsages {
+		docs = append(docs, u.Raw())
 	}
 	for _, k := range corpus.knowledge {
 		docs = append(docs, k.Raw())
@@ -646,6 +819,14 @@ func seedFixtureCorpus(t *testing.T, c *Client) {
 // csv-export-of-usage workstream. The kNN graph is undirected, so the two
 // new nodes' own selections are what merge them; the six M2.5b lists keep
 // their distances (and the pinned tie-break) unchanged.
+//
+// Migration 008 adds the corpus's second project: Project/model-eval (an
+// embedded Project, migration 003's coverage) carries its own vector stub
+// and joins the csv-export/benchmark workstream through its own selection —
+// its evaluation of usage-export tooling IS that workstream's subject. The
+// migration-008 Provider/Model/ModelUsage/AgentHarness nodes are thin by
+// construction and carry no stubs, so cluster.json pins them as singletons
+// (§3.3: the four new thin types join the singleton set).
 func clusterFixtureVectorHits() map[string][]clusterNeighbor {
 	return map[string][]clusterNeighbor{
 		"Activity/a1": {
@@ -679,6 +860,10 @@ func clusterFixtureVectorHits() map[string][]clusterNeighbor {
 		"Project/xdmod": {
 			{"Activity/a2", 0.45}, {"Project/xdmod", 0.0}, {"Activity/a3", 0.58},
 			{"Activity/a4", 0.66}, {"Concept/sacct", 0.85}, {"Knowledge/k1", 0.90},
+		},
+		"Project/model-eval": {
+			{"Activity/a2", 0.48}, {"Project/model-eval", 0.0}, {"Activity/a3", 0.62},
+			{"Activity/a4", 0.70}, {"Concept/sacct", 0.86}, {"Knowledge/k1", 0.92},
 		},
 	}
 }
@@ -717,6 +902,165 @@ func fixtureKnowledgeReadBackDoc(k Knowledge) map[string]any {
 		delete(raw, "about")
 	}
 	return raw
+}
+
+// fixtureProjectScope returns the link-scoped document subset a
+// /graph?project=<id> (or /timeline?project=<id>) read carries: the scoped
+// project, its sessions, those sessions' activities, knowledge discovered
+// there, link-reachable concepts/artifacts/repositories, and the actor
+// scope (session actors, activity-actor targets and their operated_by
+// owners, with those actors' identity entries). The migration-008 extras
+// are NOT filtered here — BuildGraph's ProjectScoped projection owns them
+// (reached-only Provider/Model/AgentHarness).
+func fixtureProjectScope(corpus fixtureCorpusDocs, projectID string) fixtureCorpusDocs {
+	out := fixtureCorpusDocs{}
+	for _, p := range corpus.projects {
+		if p.ID() == projectID {
+			out.projects = append(out.projects, p)
+		}
+	}
+	sessionIDs := map[string]bool{}
+	for _, s := range corpus.sessions {
+		if s.ProjectID() == projectID {
+			out.sessions = append(out.sessions, s)
+			sessionIDs[s.ID()] = true
+		}
+	}
+	activityIDs := map[string]bool{}
+	for _, a := range corpus.activities {
+		if sessionIDs[a.SessionID()] {
+			out.activities = append(out.activities, a)
+			activityIDs[a.ID()] = true
+		}
+	}
+	for _, k := range corpus.knowledge {
+		if activityIDs[k.DiscoveredIn()] {
+			out.knowledge = append(out.knowledge, k)
+		}
+	}
+	// Concepts: mentioned by an in-scope activity or about-ed by in-scope
+	// knowledge (link-scoped visibility, §3.2).
+	conceptIDs := map[string]bool{}
+	for _, a := range out.activities {
+		for _, id := range a.Mentions() {
+			conceptIDs[id] = true
+		}
+	}
+	for _, k := range out.knowledge {
+		for _, id := range k.About() {
+			conceptIDs[id] = true
+		}
+	}
+	for _, c := range corpus.concepts {
+		if conceptIDs[c.ID()] {
+			out.concepts = append(out.concepts, c)
+		}
+	}
+	// Artifacts: the unbounded references|part_of closure of the directly
+	// linked seeds (produced/references from in-scope activities and
+	// references from in-scope knowledge), cycle-safe BFS — the
+	// resolveArtifactClosure rule.
+	artifactByID := make(map[string]Artifact, len(corpus.artifacts))
+	for _, a := range corpus.artifacts {
+		artifactByID[a.ID()] = a
+	}
+	queue := []string{}
+	for _, a := range out.activities {
+		queue = append(queue, a.Produced()...)
+		queue = append(queue, a.References()...)
+	}
+	for _, k := range out.knowledge {
+		queue = append(queue, k.References()...)
+	}
+	reach := map[string]bool{}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if reach[id] {
+			continue
+		}
+		art, ok := artifactByID[id]
+		if !ok {
+			continue
+		}
+		reach[id] = true
+		queue = append(queue, art.References()...)
+		if art.PartOf() != "" {
+			queue = append(queue, art.PartOf())
+		}
+	}
+	for _, a := range corpus.artifacts {
+		if reach[a.ID()] {
+			out.artifacts = append(out.artifacts, a)
+		}
+	}
+	// Repositories: the scoped project's repositories, an in-scope
+	// session's repository, an in-scope artifact's repository.
+	repoIDs := map[string]bool{}
+	for _, p := range out.projects {
+		for _, id := range p.Repositories() {
+			repoIDs[id] = true
+		}
+	}
+	for _, s := range out.sessions {
+		if s.RepositoryID() != "" {
+			repoIDs[s.RepositoryID()] = true
+		}
+	}
+	for _, a := range out.artifacts {
+		if a.RepositoryID() != "" {
+			repoIDs[a.RepositoryID()] = true
+		}
+	}
+	for _, r := range corpus.repositories {
+		if repoIDs[r.ID()] {
+			out.repositories = append(out.repositories, r)
+		}
+	}
+	// Actors: in-scope sessions' actors, in-scope activities' actors, and
+	// the operated_by owners of those actors (graphActorScope).
+	actorByID := make(map[string]Actor, len(corpus.actors))
+	for _, a := range corpus.actors {
+		actorByID[a.ID()] = a
+	}
+	actorIDs := map[string]bool{}
+	for _, s := range out.sessions {
+		if s.ActorID() != "" {
+			actorIDs[s.ActorID()] = true
+		}
+	}
+	for _, a := range out.activities {
+		for _, id := range a.Actors() {
+			actorIDs[id] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for id := range actorIDs {
+			if owner := actorByID[id].OperatedBy(); owner != "" && !actorIDs[owner] {
+				actorIDs[owner] = true
+				changed = true
+			}
+		}
+	}
+	for _, a := range corpus.actors {
+		if actorIDs[a.ID()] {
+			out.actors = append(out.actors, a)
+		}
+	}
+	// Identity entries of the in-scope actors (unmaterialized refs skipped).
+	entryIDs := map[string]bool{}
+	for _, a := range out.actors {
+		for _, id := range a.Identities() {
+			entryIDs[id] = true
+		}
+	}
+	for _, e := range corpus.identityEntries {
+		if entryIDs[e.ID()] {
+			out.identityEntries = append(out.identityEntries, e)
+		}
+	}
+	return out
 }
 
 // writeFixturesTo renders the full §3.3 conformance fixture set into dir.
@@ -762,11 +1106,65 @@ func writeFixturesTo(t *testing.T, dir string) {
 	// the production buildRevisions path. meta.json's revision is the
 	// newest commit, keeping the two fixtures self-consistent.
 	write("revisions.json", buildRevisions(fixtureRevisions(), revisionsLimitDefault))
+	// graph.json is the All-Projects read over the full corpus — with the
+	// migration-008 documents it exercises all 12 node types and all 21
+	// link.rels (spec §3.3: Provider/Model/ModelUsage/AgentHarness nodes,
+	// the provider/model/activity/instance_of rels and ModelUsage→Session
+	// via session, plus the corpus's co_mention and references edges).
 	g := BuildGraph(corpus.actors, corpus.projects, corpus.sessions, corpus.activities,
-		corpus.knowledge, corpus.concepts, corpus.artifacts, corpus.repositories, corpus.identityEntries)
+		corpus.knowledge, corpus.concepts, corpus.artifacts, corpus.repositories,
+		corpus.identityEntries, fixtureCorpusExtras(corpus))
 	write("graph.json", g)
 	write("graph-empty.json", BuildGraph(nil, nil, nil, nil, nil, nil, nil, nil, nil))
+	// graph-project-shared.json pins the project-scoped read over the
+	// two-humans/two-projects corpus (§3.3): the scoped Project/xdmod graph
+	// carries the shared Provider/Model/AgentHarness nodes reached by its
+	// own usages/actors, never the other human's actors/sessions/activities/
+	// usages, and excludes the unlinked globals until something in scope
+	// reaches them. The migration-008 extras are passed unfiltered with
+	// ProjectScoped: BuildGraph's link-scoped projection (the same rule the
+	// live WOQL query applies) keeps only the reached nodes, and the
+	// endpoint invariant suppresses the scoped project's co_mention edge
+	// to the out-of-scope project.
+	scoped := fixtureProjectScope(corpus, "Project/xdmod")
+	write("graph-project-shared.json", BuildGraph(scoped.actors, scoped.projects, scoped.sessions,
+		scoped.activities, scoped.knowledge, scoped.concepts, scoped.artifacts, scoped.repositories,
+		scoped.identityEntries, GraphExtra{
+			Providers: corpus.providers, Models: corpus.models,
+			ModelUsages: corpus.modelUsages, AgentHarnesses: corpus.agentHarnesses,
+			ProjectScoped: true,
+		}))
+	// graph-days-window.json pins ?days=1 at the fixed fixture clock
+	// (cutoff 2026-11-29T12:00:00Z): a1/a2 and k1/k2 fall outside the
+	// window, a3/a4 stay. The window applies to Activity/Knowledge only —
+	// sessions and the untyped nodes are never windowed — so the
+	// session-level usages follow their sessions (including u2, whose
+	// at=2026-11-15 proves ModelUsage.at itself is not windowed) while the
+	// activity-linked u4 disappears with its out-of-window a1. The
+	// days filter itself is the pinned activitiesAfter/knowledgeAfter
+	// reference semantics the WOQL pushdown must match.
+	daysCutoff := now.AddDate(0, 0, -1).Format(time.RFC3339)
+	write("graph-days-window.json", BuildGraph(corpus.actors, corpus.projects, corpus.sessions,
+		activitiesAfter(corpus.activities, daysCutoff), knowledgeAfter(corpus.knowledge, daysCutoff),
+		corpus.concepts, corpus.artifacts, corpus.repositories, corpus.identityEntries,
+		fixtureCorpusExtras(corpus)))
 	write("doc.json", map[string]any{"@type": "Concept", "@id": "Concept/sacct", "label": "sacct"})
+	// Migration-008 /doc goldens. Raw() emits exactly the stored-document
+	// shape: absent optionals stay absent — the honest-backfill rule the
+	// backfilled pair pins, and the per-use shape the runtime pair pins.
+	// The same model at two reasoning levels (doc-model-usage /
+	// doc-model-usage-2) proves the multi-reasoning round-trip and the
+	// distinct per-use ids; the backfill live conformance test
+	// (TestBackfillFixtureLiveReadBackConformance) proves these bytes are
+	// what the production migration produced.
+	usageByID := make(map[string]ModelUsage, len(corpus.modelUsages))
+	for _, u := range corpus.modelUsages {
+		usageByID[u.ID()] = u
+	}
+	write("doc-model-usage.json", usageByID[fixtureUsageRuntimeHighID].Raw())
+	write("doc-model-usage-2.json", usageByID[fixtureUsageRuntimeLowID].Raw())
+	write("doc-model-usage-backfill.json", usageByID[fixtureBackfillUsageID()].Raw())
+	write("doc-provider-backfill.json", corpus.providers[0].Raw())
 	write("projects.json", buildProjectsList(corpus.projects, corpus.nameEntries))
 	// knowledge.json pins GET /api/v1/knowledge over the same corpus:
 	// full Knowledge documents plus derived project/actors context,
@@ -795,12 +1193,18 @@ func writeFixturesTo(t *testing.T, dir string) {
 		knowledgeRows = append(knowledgeRows, row)
 	}
 	write("knowledge.json", buildKnowledgeItems(knowledgeRows))
-	write("timeline.json", WorkstreamData{Project: corpus.projects[0], Sessions: corpus.sessions, Activities: corpus.activities, Knowledge: corpus.knowledge})
+	// timeline.json / workstream.md pin ONE project's substream
+	// (Project/xdmod, the corpus's first project). The corpus now carries a
+	// second human's project, so the render must scope exactly like the
+	// live CollectWorkstream (sessions of the project → their activities →
+	// knowledge discovered there) instead of passing every document.
+	write("timeline.json", WorkstreamData{Project: corpus.projects[0],
+		Sessions: scoped.sessions, Activities: scoped.activities, Knowledge: scoped.knowledge})
 	// workstream.md is the one non-JSON golden (byte-wise compare). The live
 	// handler's "generated <RFC3339>" stamp is wall-clock; pin it to the fixed
 	// fixture clock so regeneration is byte-identical (spec §3.3 fixed clock).
 	md := regexp.MustCompile(`generated \S+`).ReplaceAllString(
-		RenderWorkstream(corpus.projects[0], corpus.sessions, corpus.activities, corpus.knowledge),
+		RenderWorkstream(corpus.projects[0], scoped.sessions, scoped.activities, scoped.knowledge),
 		"generated "+now.Format(time.RFC3339))
 	writeRaw("workstream.md", []byte(md))
 	// The corpus carries ONE outcome-less activity (a3), so review.json
@@ -812,9 +1216,12 @@ func writeFixturesTo(t *testing.T, dir string) {
 	// clusterFixtureVectorHits mirrors the /api/search vector responses for
 	// each document's own embedded text. k=2 (not the default 5) so the
 	// fixture pins a meaningful multi-cluster split plus the boundary
-	// tie-break; on 8 embedded nodes (Activity, Knowledge, Concept, Project
-	// — migration 003 widened the coverage) the default k would collapse the
-	// whole set into one component.
+	// tie-break; on the 9 embedded nodes (Activity, Knowledge, Concept,
+	// Project — migration 003 widened the coverage; migration 008 adds the
+	// corpus's second Project) the default k would collapse the whole set
+	// into one component. The four migration-008 node types are thin by
+	// construction (§3.2): no stubs, so they cluster as singletons and the
+	// fixture regenerates counts over the 12-type universe.
 	nodeIDs := make([]string, 0, len(g.Nodes))
 	for _, n := range g.Nodes {
 		nodeIDs = append(nodeIDs, n.ID)
@@ -828,6 +1235,17 @@ func writeFixturesTo(t *testing.T, dir string) {
 	write("error-bad-request.json", errorEnvelope("bad_request", "id parameter required"))
 	write("error-unauthorized.json", errorEnvelope("unauthorized", "missing or invalid bearer token"))
 	write("error-predicate-not-allowed.json", errorEnvelope("predicate_not_allowed", predErr.Error()))
+	// error-invalid-subject.json pins the migration-008 /link rejection
+	// (§3.2): a ModelUsage subject is refused with 400 invalid_subject and
+	// the exact sentinel message, even when the predicate is whitelisted
+	// (session) and the object exists. The message is the same sentinel
+	// construction ApplyLink emits; the live-path fidelity (CLI, MCP and
+	// the HTTP surface all answering this byte-identical message, with
+	// ModelUsage.session left unchanged) is pinned by
+	// TestLinkRejectsModelUsageSubject, TestMCPLinkRejectsModelUsageSubject
+	// and TestServeLinkInvalidSubject.
+	invalidSubjectErr := sentinelErrorf(ErrInvalidSubject, "ModelUsage is not a valid link subject")
+	write("error-invalid-subject.json", errorEnvelope("invalid_subject", invalidSubjectErr.Error()))
 }
 
 // TestWriteFixtures regenerates the Desktop API conformance fixtures

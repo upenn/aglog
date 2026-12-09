@@ -1,0 +1,5 @@
+{
+  "@id": "Provider/openai",
+  "@type": "Provider",
+  "name": "OpenAI"
+}

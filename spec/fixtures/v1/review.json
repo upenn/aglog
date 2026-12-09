@@ -5,8 +5,8 @@
     "activities": 4,
     "concepts": 1,
     "knowledge": 2,
-    "projects": 1,
-    "sessions": 2
+    "projects": 2,
+    "sessions": 3
   },
   "concept_usage": {
     "Concept/sacct": 4

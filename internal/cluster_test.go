@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -60,32 +61,58 @@ func TestClusterFixtureCorpus(t *testing.T) {
 		nodeIDs = append(nodeIDs, n.ID)
 	}
 	assignments, clusters := BuildClusterAssignments(nodeIDs, clusterFixtureVectorHits(), 2)
-	want := map[string]string{
-		"Activity/a1":         "C1", // sacct/parser + elapsed-semantics group,
-		"Knowledge/k1":        "C1", // joined by its Concept (003)
-		"Knowledge/k2":        "C1",
-		"Concept/sacct":       "C1",
-		"Activity/a2":         "C2", // csv-export workstream (a3's acceptance
-		"Activity/a3":         "C2", // smoke covered that work), joined by its
-		"Activity/a4":         "C2", // Project (003)
-		"Project/xdmod":       "C2",
-		"Actor/hermes":        "C3",
-		"Actor/jamie":         "C4",
-		"Artifact/report-csv": "C5",
-		"Repository/aglog":    "C6",
-		"Session/s1":          "C7",
-		"Session/s2":          "C8",
+	// The two semantic groups are unchanged by migration 008: the
+	// sacct/parser + elapsed-semantics family (joined by its Concept, 003)
+	// and the csv-export workstream (joined by its Projects, 003 + 008's
+	// second project).
+	want := map[string][]string{
+		"C1": {"Activity/a1", "Knowledge/k1", "Knowledge/k2", "Concept/sacct"},
+		"C2": {"Activity/a2", "Activity/a3", "Activity/a4", "Project/xdmod", "Project/model-eval"},
 	}
-	const wantClusters = 8
+	members := map[string][]string{}
+	for id, cid := range assignments {
+		members[cid] = append(members[cid], id)
+	}
+	for cid := range members {
+		sort.Strings(members[cid])
+	}
+	for cid, ids := range want {
+		sorted := append([]string{}, ids...)
+		sort.Strings(sorted)
+		if fmt.Sprint(members[cid]) != fmt.Sprint(sorted) {
+			t.Fatalf("cluster %s = %v, want %v", cid, members[cid], sorted)
+		}
+	}
+	// Every other node — including migration 008's Provider/Model/
+	// ModelUsage/AgentHarness thin types (§3.3: singleton assignments) —
+	// clusters alone: a cluster id with exactly one member.
+	if len(assignments) != len(g.Nodes) {
+		t.Fatalf("assignments must cover every node: %d vs %d", len(assignments), len(g.Nodes))
+	}
+	for cid, ids := range members {
+		if _, known := want[cid]; known {
+			continue
+		}
+		if len(ids) != 1 {
+			t.Fatalf("cluster %s must be a singleton, got %v", cid, ids)
+		}
+	}
+	// Two semantic clusters + one singleton per remaining node.
+	wantClusters := len(g.Nodes) - (len(want["C1"]) - 1) - (len(want["C2"]) - 1)
 	if clusters != wantClusters {
 		t.Fatalf("clusters = %d, want %d (assignments %v)", clusters, wantClusters, assignments)
 	}
-	if len(assignments) != len(want) {
-		t.Fatalf("assignments = %v, want %d entries", assignments, len(want))
-	}
-	for id, cid := range want {
-		if assignments[id] != cid {
-			t.Errorf("assignments[%s] = %q, want %q", id, assignments[id], cid)
+	// The four new thin types are explicitly part of the universe.
+	for _, prefix := range []string{"Provider/", "Model/", "ModelUsage/", "AgentHarness/"} {
+		found := false
+		for _, id := range nodeIDs {
+			if strings.HasPrefix(id, prefix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("fixture corpus graph missing thin type %s: %v", prefix, nodeIDs)
 		}
 	}
 }
