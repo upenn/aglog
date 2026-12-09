@@ -256,6 +256,10 @@ func BuildMux(c *Client, token string) *http.ServeMux {
 			Ref:       ref,
 		})
 		if err != nil {
+			if errors.Is(err, errUnsafeKnowledgeQuery) {
+				writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, "server_error", err.Error())
 			return
 		}

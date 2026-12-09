@@ -286,26 +286,38 @@ func (d Activity) Outcome() string  { return d.outcome }
 // activity is about, distinct from what it produced.
 func (d Activity) References() []string { return d.references }
 
+// requiredSet normalizes a required Set-valued wire field to a non-nil
+// slice. Spec §3.2 requires these fields to always render as arrays (possibly
+// empty); TerminusDB does not persist an empty Set, so a read-back document
+// may omit the property entirely. Normalizing at the parse/Raw boundary keeps
+// the struct-backed read path (/timeline) emitting `[]` instead of `null` or
+// an omitted key. Optional sets (e.g. Activity.actors) deliberately keep
+// their nil/omitted semantics.
+func requiredSet(ids []string) []string {
+	if ids == nil {
+		return []string{}
+	}
+	return ids
+}
+
 func parseActivity(raw map[string]any) Activity {
 	return Activity{id: str(raw, "@id"), kind: str(raw, "kind"), summary: str(raw, "summary"),
 		detail: str(raw, "detail"), at: str(raw, "at"), sessionID: str(raw, "session"),
-		partOf: str(raw, "part_of"), mentions: idList(raw, "mentions"),
-		produced: idList(raw, "produced"), relatedTo: idList(raw, "related_to"),
+		partOf: str(raw, "part_of"), mentions: requiredSet(idList(raw, "mentions")),
+		produced: requiredSet(idList(raw, "produced")), relatedTo: requiredSet(idList(raw, "related_to")),
 		actors: idList(raw, "actors"), references: idList(raw, "references"),
 		outcome: str(raw, "outcome")}
 }
 
 func (d Activity) Raw() map[string]any {
 	raw := map[string]any{"@type": "Activity", "@id": d.id, "kind": d.kind, "summary": d.summary,
-		"at": d.at, "session": d.sessionID, "mentions": d.mentions, "produced": d.produced}
+		"at": d.at, "session": d.sessionID, "mentions": requiredSet(d.mentions),
+		"produced": requiredSet(d.produced), "related_to": requiredSet(d.relatedTo)}
 	if d.detail != "" {
 		raw["detail"] = d.detail
 	}
 	if d.partOf != "" {
 		raw["part_of"] = d.partOf
-	}
-	if d.relatedTo != nil {
-		raw["related_to"] = d.relatedTo
 	}
 	// The EMPTY actors set is never written (Task 18g): the CLI always
 	// resolves at least the session primary, so an absent set means "not
@@ -374,12 +386,12 @@ func (d Knowledge) References() []string { return d.references }
 func parseKnowledge(raw map[string]any) Knowledge {
 	return Knowledge{id: str(raw, "@id"), statement: str(raw, "statement"), detail: str(raw, "detail"),
 		at: str(raw, "at"), discoveredIn: str(raw, "discovered_in"), supersedes: str(raw, "supersedes"),
-		about: idList(raw, "about"), references: idList(raw, "references")}
+		about: requiredSet(idList(raw, "about")), references: idList(raw, "references")}
 }
 
 func (d Knowledge) Raw() map[string]any {
 	raw := map[string]any{"@type": "Knowledge", "@id": d.id, "statement": d.statement,
-		"at": d.at, "about": d.about}
+		"at": d.at, "about": requiredSet(d.about)}
 	if d.detail != "" {
 		raw["detail"] = d.detail
 	}

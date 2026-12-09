@@ -50,10 +50,12 @@ func TestBuildGraph(t *testing.T) {
 // (spec §3.2: edge direction = triple direction — source is the subject,
 // target the object; Knowledge is the subject of discovered_in).
 func TestBuildGraphDiscoveredInDirection(t *testing.T) {
+	activities := []Activity{parseActivity(map[string]any{"@id": "Activity/a1", "kind": "fix",
+		"summary": "s", "at": "2026-11-29T10:00:00Z", "session": "Session/s1"})}
 	knowledge := []Knowledge{parseKnowledge(map[string]any{"@id": "Knowledge/k1",
 		"statement": "ElapsedRaw is seconds", "at": "2026-11-29T10:05:00Z",
 		"discovered_in": "Activity/a1", "about": []any{}})}
-	g := BuildGraph(nil, nil, nil, nil, knowledge, nil, nil, nil, nil)
+	g := BuildGraph(nil, nil, nil, activities, knowledge, nil, nil, nil, nil)
 	want := "Knowledge/k1|discovered_in|Activity/a1"
 	for _, l := range g.Links {
 		if l.Rel != "discovered_in" {
@@ -667,14 +669,15 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	if len(projBranch) != 3 || projBranch[1]["@type"] != "Equals" {
 		t.Fatalf("project branch must pin D to the scoped project: %v", projBranch)
 	}
-	// actor branch: Or(session actor, operated_by owner)
+	// actor branch: Or(session actor, operated_by owner, in-scope activity
+	// actors, those activity actors' operated_by owners)
 	actorBranch := branchConds(0)
 	if len(actorBranch) != 3 {
 		t.Fatalf("actor branch must carry scope conditions: %v", actorBranch)
 	}
 	actorOr := actorBranch[1]["or"].([]map[string]any)
-	if len(actorOr) != 2 {
-		t.Fatalf("actor branch must have 2 disjuncts: %v", actorOr)
+	if len(actorOr) != 4 {
+		t.Fatalf("actor branch must have 4 disjuncts: %v", actorOr)
 	}
 	// concept branch: Or(activity mentions, knowledge about)
 	conceptBranch := branchConds(5)
@@ -716,34 +719,46 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 			t.Fatalf("artifact Member list[%d] = %v, want %s", i, closureList[i], want)
 		}
 	}
-	// repository branch: Or(project repositories, in-scope artifact repository)
+	// repository branch: Or(project repositories, session repository,
+	// in-scope artifact repository)
 	repoBranch := branchConds(7)
 	if len(repoBranch) != 3 {
 		t.Fatalf("repository branch must carry scope conditions: %v", repoBranch)
 	}
 	repoOr := repoBranch[1]["or"].([]map[string]any)
-	if len(repoOr) != 2 {
-		t.Fatalf("repository branch must have 2 disjuncts: %v", repoOr)
+	if len(repoOr) != 3 {
+		t.Fatalf("repository branch must have 3 disjuncts: %v", repoOr)
 	}
 	if repoOr[0]["subject"].(map[string]any)["node"] != "Project/p1" ||
 		repoOr[0]["predicate"].(map[string]any)["node"] != "repositories" {
 		t.Fatalf("repository branch must include the scoped project's repositories rel: %v", repoOr[0])
 	}
-	repoArtifact := repoOr[1]["and"].([]map[string]any)
+	// session repository disjunct: (SR repository D) AND (SR project p1)
+	sessRepo := repoOr[1]["and"].([]map[string]any)
+	if len(sessRepo) != 2 ||
+		sessRepo[0]["predicate"].(map[string]any)["node"] != "repository" ||
+		sessRepo[0]["object"].(map[string]any)["variable"] != "D" ||
+		sessRepo[1]["subject"].(map[string]any)["variable"] != "SR" ||
+		sessRepo[1]["object"].(map[string]any)["node"] != "Project/p1" {
+		t.Fatalf("repository branch must include in-scope Session.repository: %v", repoOr[1])
+	}
+	// artifact repository disjunct: (RA repository D) AND Member(RA, closure)
+	repoArtifact := repoOr[2]["and"].([]map[string]any)
 	if len(repoArtifact) != 2 || repoArtifact[1]["@type"] != "Member" {
-		t.Fatalf("repository artifact disjunct must be (repository triple, Member): %v", repoOr[1])
+		t.Fatalf("repository artifact disjunct must be (repository triple, Member): %v", repoOr[2])
 	}
 	if repoArtifact[1]["member"].(map[string]any)["variable"] != "RA" {
 		t.Fatalf("repository Member must test RA: %v", repoArtifact[1])
 	}
-	// identity branch: Or(session actor identities, operated_by owner identities)
+	// identity branch: Or(session actor identities, operated_by owner
+	// identities, activity actor identities, activity actor owner identities)
 	identityBranch := branchConds(8)
 	if len(identityBranch) != 3 {
 		t.Fatalf("identity branch must carry scope conditions: %v", identityBranch)
 	}
 	identityOr := identityBranch[1]["or"].([]map[string]any)
-	if len(identityOr) != 2 {
-		t.Fatalf("identity branch must have 2 disjuncts: %v", identityOr)
+	if len(identityOr) != 4 {
+		t.Fatalf("identity branch must have 4 disjuncts: %v", identityOr)
 	}
 
 	// project + days: the days window stays on Activity/Knowledge only —
@@ -803,6 +818,258 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	for _, i := range []int{0, 1, 2, 5, 6, 7, 8} {
 		if conds := ors[i]["and"].([]map[string]any); len(conds) != 2 {
 			t.Fatalf("branch %d must stay unfiltered: %v", i, conds)
+		}
+	}
+}
+
+// assertGraphLinkEndpointsPresent pins the graph-wide invariant (spec §3.2): every
+// emitted link has both endpoints in the node set. A scoped graph proves it
+// by construction; this makes the contract explicit for any payload.
+func assertGraphLinkEndpointsPresent(t *testing.T, g GraphJSON) {
+	t.Helper()
+	nodes := make(map[string]bool, len(g.Nodes))
+	for _, n := range g.Nodes {
+		nodes[n.ID] = true
+	}
+	for _, l := range g.Links {
+		if !nodes[l.Source] || !nodes[l.Target] {
+			t.Fatalf("dangling link %s|%s|%s (nodes: %v)", l.Source, l.Rel, l.Target, nodes)
+		}
+	}
+}
+
+// TestBuildGraphLinkEndpointInvariant pins the link-set invariant in the
+// pure builder: references to documents outside the supplied node set are
+// not serialized. The scoped project's co_mention to another project and
+// cross-project supersedes/parent/part_of/related_to links all suppress;
+// links whose endpoints exist stay.
+func TestBuildGraphLinkEndpointInvariant(t *testing.T) {
+	actors := []Actor{
+		parseActor(map[string]any{"@id": "Actor/hermes", "name": "hermes", "actor_type": "agent",
+			"operated_by": "Actor/jamie", "identities": []any{"IdentityEntry/hermes-gh"}}),
+		parseActor(map[string]any{"@id": "Actor/jamie", "name": "jamie", "actor_type": "human"}),
+	}
+	projects := []Project{parseProject(map[string]any{"@id": "Project/p1", "name": "p1",
+		"repositories": []any{"Repository/r1", "Repository/missing"},
+		"co_mention":   []any{"Project/p2"}})}
+	sessions := []Session{parseSession(map[string]any{"@id": "Session/s1", "actor": "Actor/hermes",
+		"project": "Project/p1", "repository": "Repository/r1", "parent": "Session/other",
+		"started_at": "2026-12-01T09:00:00Z"})}
+	activities := []Activity{parseActivity(map[string]any{"@id": "Activity/a1", "kind": "fix",
+		"summary": "s", "at": "2026-12-01T10:00:00Z", "session": "Session/s1",
+		"actors": []any{"Actor/hermes", "Actor/jamie"}, "part_of": "Activity/other",
+		"related_to": []any{"Activity/other"}, "mentions": []any{"Concept/c1", "Concept/missing"}})}
+	knowledge := []Knowledge{parseKnowledge(map[string]any{"@id": "Knowledge/k1",
+		"statement": "s", "at": "2026-12-01T11:00:00Z", "discovered_in": "Activity/a1",
+		"about": []any{"Concept/c1", "Concept/missing"}, "supersedes": "Knowledge/other"})}
+	concepts := []Concept{parseConcept(map[string]any{"@id": "Concept/c1", "label": "c1"})}
+	artifacts := []Artifact{parseArtifact(map[string]any{"@id": "Artifact/a1",
+		"path": "x", "at": "2026-12-01T10:30:00Z", "repository": "Repository/r1"})}
+	repositories := []Repository{parseRepository(map[string]any{"@id": "Repository/r1", "name": "r1"})}
+	identityEntries := []IdentityEntry{parseIdentityEntry(map[string]any{
+		"@id": "IdentityEntry/hermes-gh", "handle": "hermes-bot", "context": "github"})}
+
+	g := BuildGraph(actors, projects, sessions, activities, knowledge, concepts, artifacts,
+		repositories, identityEntries)
+	assertGraphLinkEndpointsPresent(t, g)
+
+	want := map[string]bool{
+		"Session/s1|repository|Repository/r1":   false,
+		"Activity/a1|actors|Actor/jamie":        false,
+		"Actor/hermes|operated_by|Actor/jamie":  false,
+		"Knowledge/k1|about|Concept/c1":         false,
+		"Project/p1|repositories|Repository/r1": false,
+	}
+	for _, l := range g.Links {
+		k := l.Source + "|" + l.Rel + "|" + l.Target
+		if _, ok := want[k]; ok {
+			want[k] = true
+		}
+		switch l.Rel {
+		case "co_mention", "supersedes", "parent", "part_of", "related_to":
+			t.Fatalf("out-of-scope %s link must be suppressed: %+v", l.Rel, l)
+		}
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Fatalf("missing in-scope link %s in %+v", k, g.Links)
+		}
+	}
+}
+
+// TestBuildGraphAllProjectsCrossProjectLinksPreserved pins the All-Projects
+// behavior: with every document in the node set, co_mention and the
+// cross-project typed links resolve and are emitted unchanged.
+func TestBuildGraphAllProjectsCrossProjectLinksPreserved(t *testing.T) {
+	projects := []Project{
+		parseProject(map[string]any{"@id": "Project/p1", "name": "p1", "co_mention": []any{"Project/p2"}}),
+		parseProject(map[string]any{"@id": "Project/p2", "name": "p2"}),
+	}
+	sessions := []Session{
+		parseSession(map[string]any{"@id": "Session/s1", "project": "Project/p1",
+			"started_at": "2026-12-01T09:00:00Z", "parent": "Session/s2"}),
+		parseSession(map[string]any{"@id": "Session/s2", "project": "Project/p2",
+			"started_at": "2026-12-01T09:00:00Z"}),
+	}
+	activities := []Activity{
+		parseActivity(map[string]any{"@id": "Activity/a1", "kind": "fix", "summary": "s",
+			"at": "2026-12-01T10:00:00Z", "session": "Session/s1",
+			"part_of": "Activity/a2", "related_to": []any{"Activity/a2"}}),
+		parseActivity(map[string]any{"@id": "Activity/a2", "kind": "fix", "summary": "s",
+			"at": "2026-12-01T10:00:00Z", "session": "Session/s2"}),
+	}
+	knowledge := []Knowledge{
+		parseKnowledge(map[string]any{"@id": "Knowledge/k1", "statement": "s",
+			"at": "2026-12-01T11:00:00Z", "discovered_in": "Activity/a1", "supersedes": "Knowledge/k2"}),
+		parseKnowledge(map[string]any{"@id": "Knowledge/k2", "statement": "s",
+			"at": "2026-12-01T10:30:00Z", "discovered_in": "Activity/a2"}),
+	}
+	g := BuildGraph(nil, projects, sessions, activities, knowledge, nil, nil, nil, nil)
+	assertGraphLinkEndpointsPresent(t, g)
+	want := map[string]bool{
+		"Project/p1|co_mention|Project/p2":     false,
+		"Session/s1|parent|Session/s2":         false,
+		"Activity/a1|part_of|Activity/a2":      false,
+		"Activity/a1|related_to|Activity/a2":   false,
+		"Knowledge/k1|supersedes|Knowledge/k2": false,
+	}
+	for _, l := range g.Links {
+		k := l.Source + "|" + l.Rel + "|" + l.Target
+		if _, ok := want[k]; ok {
+			want[k] = true
+		}
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Fatalf("All-Projects graph dropped %s: %+v", k, g.Links)
+		}
+	}
+}
+
+// TestFetchGraphProjectScopeLinkTargetInclusionLive is the live scope gate
+// for the two inclusion fixes: a Session.repository target that is NOT in
+// Project.repositories still appears, and a deviating Activity.actors target
+// (not the session actor or its owner) appears with its identity. It also
+// pins the no-dangling invariant and the co_mention / cross-project typed
+// link suppression, plus the unchanged All-Projects graph.
+func TestFetchGraphProjectScopeLinkTargetInclusionLive(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	if _, err := c.Post([]map[string]any{
+		{"@type": "IdentityEntry", "@id": "IdentityEntry/deviating-gh", "handle": "deviating", "context": "github"},
+		{"@type": "IdentityEntry", "@id": "IdentityEntry/deviating-owner-gh", "handle": "deviating-owner", "context": "github"},
+		{"@type": "Actor", "@id": "Actor/hermes", "name": "hermes", "actor_type": "agent"},
+		{"@type": "Actor", "@id": "Actor/deviating-owner", "name": "deviating-owner", "actor_type": "human",
+			"identities": []any{"IdentityEntry/deviating-owner-gh"}},
+		{"@type": "Actor", "@id": "Actor/deviating", "name": "deviating", "actor_type": "human",
+			"identities": []any{"IdentityEntry/deviating-gh"}, "operated_by": "Actor/deviating-owner"},
+		{"@type": "Actor", "@id": "Actor/other", "name": "other", "actor_type": "human"},
+		{"@type": "Project", "@id": "Project/other", "name": "Other"},
+		{"@type": "Project", "@id": "Project/scoped", "name": "Scoped",
+			"co_mention": []any{"Project/other"}},
+		{"@type": "Repository", "@id": "Repository/session-only", "name": "session-only"},
+		{"@type": "Session", "@id": "Session/other-1", "actor": "Actor/other",
+			"project": "Project/other", "started_at": "2026-12-01T09:00:00Z"},
+		{"@type": "Session", "@id": "Session/scoped-1", "actor": "Actor/hermes",
+			"project": "Project/scoped", "repository": "Repository/session-only",
+			"started_at": "2026-12-01T09:00:00Z", "parent": "Session/other-1"},
+		{"@type": "Activity", "@id": "Activity/other-act", "kind": "fix", "summary": "other",
+			"at": "2026-12-01T10:00:00Z", "session": "Session/other-1",
+			"actors": []any{"Actor/other"}, "mentions": []any{}, "produced": []any{}},
+		{"@type": "Activity", "@id": "Activity/scoped-act", "kind": "fix", "summary": "scoped",
+			"at": "2026-12-01T10:00:00Z", "session": "Session/scoped-1",
+			"actors": []any{"Actor/deviating"}, "mentions": []any{}, "produced": []any{},
+			"part_of": "Activity/other-act", "related_to": []any{"Activity/other-act"}},
+		{"@type": "Knowledge", "@id": "Knowledge/other-k", "statement": "other k",
+			"at": "2026-12-01T11:00:00Z", "discovered_in": "Activity/other-act", "about": []any{}},
+		{"@type": "Knowledge", "@id": "Knowledge/scoped-k", "statement": "scoped k",
+			"at": "2026-12-01T11:00:00Z", "discovered_in": "Activity/scoped-act",
+			"about": []any{}, "supersedes": "Knowledge/other-k"},
+	}, "tester", "seed scope edge cases", false); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := FetchGraph(c, GraphOptions{ProjectID: "Project/scoped"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := map[string]Node{}
+	for _, n := range g.Nodes {
+		nodes[n.ID] = n
+	}
+	if _, ok := nodes["Repository/session-only"]; !ok {
+		t.Fatalf("Session.repository target missing from project scope: %v", nodes)
+	}
+	deviating, ok := nodes["Actor/deviating"]
+	if !ok {
+		t.Fatalf("deviating Activity.actors target missing from project scope: %v", nodes)
+	}
+	if len(deviating.Identities) != 1 || deviating.Identities[0].Handle != "deviating" {
+		t.Fatalf("activity actor identity must materialize from in-scope entry: %+v", deviating.Identities)
+	}
+	// The activity actor's own operated_by owner is in scope too: the actor
+	// branch's activity-actor owner disjunct must include it, its identity
+	// must materialize, and the tenancy link must resolve.
+	owner, ok := nodes["Actor/deviating-owner"]
+	if !ok {
+		t.Fatalf("activity actor's operated_by owner missing from project scope: %v", nodes)
+	}
+	if deviating.OperatedBy != "Actor/deviating-owner" {
+		t.Fatalf("deviating actor operated_by = %q, want Actor/deviating-owner", deviating.OperatedBy)
+	}
+	if len(owner.Identities) != 1 || owner.Identities[0].Handle != "deviating-owner" {
+		t.Fatalf("activity actor owner identity must materialize: %+v", owner.Identities)
+	}
+	for _, id := range []string{"Project/other", "Actor/other", "Activity/other-act", "Knowledge/other-k"} {
+		if _, ok := nodes[id]; ok {
+			t.Fatalf("out-of-scope %s leaked into project graph: %v", id, nodes)
+		}
+	}
+	assertGraphLinkEndpointsPresent(t, g)
+
+	want := map[string]bool{
+		"Session/scoped-1|repository|Repository/session-only":  false,
+		"Activity/scoped-act|actors|Actor/deviating":           false,
+		"Actor/deviating|operated_by|Actor/deviating-owner":    false,
+		"Session/scoped-1|project|Project/scoped":              false,
+		"Knowledge/scoped-k|discovered_in|Activity/scoped-act": false,
+	}
+	forbidden := map[string]bool{
+		"Project/scoped|co_mention|Project/other":           true,
+		"Session/scoped-1|parent|Session/other-1":           true,
+		"Activity/scoped-act|part_of|Activity/other-act":    true,
+		"Activity/scoped-act|related_to|Activity/other-act": true,
+		"Knowledge/scoped-k|supersedes|Knowledge/other-k":   true,
+	}
+	for _, l := range g.Links {
+		k := l.Source + "|" + l.Rel + "|" + l.Target
+		if _, ok := want[k]; ok {
+			want[k] = true
+		}
+		if forbidden[k] {
+			t.Fatalf("out-of-scope link must be suppressed: %s", k)
+		}
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Fatalf("missing in-scope link %s in %+v", k, g.Links)
+		}
+	}
+
+	// All Projects: unchanged — every cross-project typed link and the
+	// co_mention edge resolve because both endpoints are in the node set.
+	all, err := FetchGraph(c, GraphOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGraphLinkEndpointsPresent(t, all)
+	allLinks := map[string]bool{}
+	for _, l := range all.Links {
+		allLinks[l.Source+"|"+l.Rel+"|"+l.Target] = true
+	}
+	for k := range forbidden {
+		if !allLinks[k] {
+			t.Fatalf("All-Projects graph must keep %s: %+v", k, all.Links)
 		}
 	}
 }

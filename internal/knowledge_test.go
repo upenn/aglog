@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +241,43 @@ func TestKnowledgeEndpointFilters(t *testing.T) {
 	}
 }
 
+// TestKnowledgeConceptFilterWithoutDiscoveredInChain pins the corrected
+// concept-only semantics (spec §3.2): `concept` tests the Knowledge.about set
+// alone, while `project` and `actor` require the discovered_in chain. A
+// chainless Knowledge with an about concept therefore matches ?concept= but
+// is excluded by every project/actor filter.
+func TestKnowledgeConceptFilterWithoutDiscoveredInChain(t *testing.T) {
+	c, ts := seedKnowledgeCorpus(t)
+	if _, err := c.Post([]map[string]any{{
+		"@type": "Knowledge", "@id": "Knowledge/chainless",
+		"statement": "chainless concept note", "at": time.Now().UTC().Format(time.RFC3339),
+		"about": []any{"Concept/shared"},
+	}}, "tester", "seed chainless concept-only knowledge", false); err != nil {
+		t.Fatalf("seed chainless knowledge: %v", err)
+	}
+
+	item := knowledgeByID(getKnowledge(t, ts, "?concept=Concept/shared"), "Knowledge/chainless")
+	if item == nil {
+		t.Fatal("concept filter must match a chainless Knowledge via about alone")
+	}
+	// No discovered_in -> no derived context, but the concept match stands.
+	if item["project"] != "" {
+		t.Fatalf("chainless derived project = %v, want empty", item["project"])
+	}
+	if actors, ok := item["actors"].([]any); !ok || len(actors) != 0 {
+		t.Fatalf("chainless derived actors = %v, want []", item["actors"])
+	}
+
+	for _, query := range []string{
+		"?project=Project/alpha", "?project=Project/beta",
+		"?actor=Actor/alice", "?actor=Actor/bob",
+	} {
+		if knowledgeByID(getKnowledge(t, ts, query), "Knowledge/chainless") != nil {
+			t.Fatalf("chainless Knowledge must not match %s (requires discovered_in chain)", query)
+		}
+	}
+}
+
 // TestKnowledgeEndpointCombinedFiltersAndEmpty pins filter composition and
 // the empty-array contract (an empty result is a normal 200 []).
 func TestKnowledgeEndpointCombinedFiltersAndEmpty(t *testing.T) {
@@ -320,5 +360,147 @@ func TestKnowledgeEndpointAuth(t *testing.T) {
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"Knowledge/k1"`) {
 		t.Fatalf("authorized request: %d %s", resp.StatusCode, b)
+	}
+}
+
+// TestKnowledgeOrderingFractionalSecondChronology pins the chronological
+// ordering rule for RFC3339 timestamps with fractional seconds. Lexical
+// string order puts "12:00:00Z" after "12:00:00.500Z" ('Z' > '.'), which
+// would report the earlier instant first; the builder must compare parsed
+// instants instead.
+func TestKnowledgeOrderingFractionalSecondChronology(t *testing.T) {
+	rows := []knowledgeRow{
+		{doc: map[string]any{"@id": "Knowledge/whole", "@type": "Knowledge",
+			"statement": "whole second", "at": "2026-11-30T12:00:00Z", "about": []any{}}},
+		{doc: map[string]any{"@id": "Knowledge/fractional", "@type": "Knowledge",
+			"statement": "fractional second", "at": "2026-11-30T12:00:00.500Z", "about": []any{}}},
+	}
+	items := buildKnowledgeItems(rows)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	if idOf(items[0]) != "Knowledge/fractional" || idOf(items[1]) != "Knowledge/whole" {
+		t.Fatalf("fractional-second order wrong: %s then %s (want fractional then whole)",
+			idOf(items[0]), idOf(items[1]))
+	}
+}
+
+// TestKnowledgeOrderingMalformedAndMissingAt pins newestFirst's total order
+// beyond valid timestamps: valid instants sort ahead of malformed ones,
+// malformed values sort lexically (descending), and missing/equal `at`
+// values fall back to the ascending @id tiebreak. Every case is checked
+// with the input reversed to prove the order is deterministic, not stable
+// input order.
+func TestKnowledgeOrderingMalformedAndMissingAt(t *testing.T) {
+	assertOrder := func(t *testing.T, rows []knowledgeRow, want ...string) {
+		t.Helper()
+		check := func(rows []knowledgeRow) {
+			t.Helper()
+			items := buildKnowledgeItems(rows)
+			got := make([]string, len(items))
+			for i, item := range items {
+				got[i] = idOf(item)
+			}
+			if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+				t.Fatalf("order = %v, want %v", got, want)
+			}
+		}
+		check(rows)
+		reversed := make([]knowledgeRow, len(rows))
+		for i := range rows {
+			reversed[len(rows)-1-i] = rows[i]
+		}
+		check(reversed)
+	}
+	row := func(id, at string) knowledgeRow {
+		doc := map[string]any{"@id": id, "@type": "Knowledge", "statement": id}
+		if at != "" {
+			doc["at"] = at
+		}
+		return knowledgeRow{doc: doc}
+	}
+
+	t.Run("valid before malformed", func(t *testing.T) {
+		assertOrder(t, []knowledgeRow{
+			row("Knowledge/valid", "2026-11-30T12:00:00Z"),
+			row("Knowledge/malformed", "not-a-time"),
+		}, "Knowledge/valid", "Knowledge/malformed")
+	})
+	t.Run("malformed lexical descending", func(t *testing.T) {
+		assertOrder(t, []knowledgeRow{
+			row("Knowledge/mal-a", "aaa"),
+			row("Knowledge/mal-z", "zzz"),
+		}, "Knowledge/mal-z", "Knowledge/mal-a")
+	})
+	t.Run("missing at id ascending", func(t *testing.T) {
+		assertOrder(t, []knowledgeRow{
+			row("Knowledge/b", ""),
+			row("Knowledge/a", ""),
+		}, "Knowledge/a", "Knowledge/b")
+	})
+	t.Run("equal malformed at id ascending", func(t *testing.T) {
+		assertOrder(t, []knowledgeRow{
+			row("Knowledge/b", "bad"),
+			row("Knowledge/a", "bad"),
+		}, "Knowledge/a", "Knowledge/b")
+	})
+	t.Run("total order across valid malformed missing", func(t *testing.T) {
+		assertOrder(t, []knowledgeRow{
+			row("Knowledge/missing-b", ""),
+			row("Knowledge/mal-a", "aaa"),
+			row("Knowledge/valid", "2026-11-30T12:00:00Z"),
+			row("Knowledge/missing-a", ""),
+			row("Knowledge/mal-z", "zzz"),
+		}, "Knowledge/valid", "Knowledge/mal-z", "Knowledge/mal-a", "Knowledge/missing-a", "Knowledge/missing-b")
+	})
+}
+
+// TestKnowledgeQRejectsNULAndControlChars pins the q input guard: an
+// embedded NUL (and other control characters) must be rejected with 400
+// bad_request before WOQL/PCRE, while regex metacharacters stay literal.
+func TestKnowledgeQRejectsNULAndControlChars(t *testing.T) {
+	_, ts := seedKnowledgeCorpus(t)
+	for _, q := range []string{"%00", "a%00b", "%01"} {
+		code, body := httpBody(t, ts.URL+"/api/v1/knowledge?q="+q)
+		if code != http.StatusBadRequest || !strings.Contains(body, `"code": "bad_request"`) {
+			t.Fatalf("q=%s must be 400 bad_request: %d %s", q, code, body)
+		}
+	}
+	// Escaping is unchanged: regexp metacharacters are literal text.
+	assertIDs(t, getKnowledge(t, ts, "?q="+url.QueryEscape("(draft) [v2]")), "Knowledge/k5")
+}
+
+// TestKnowledgeFixtureLiveReadBackConformance is the live-vs-fixture conformance
+// gate: seed the fixture corpus into a real database, read /knowledge, and
+// compare it to the committed golden. It catches read-back drift the
+// in-memory renderer cannot see — notably that TerminusDB does not persist
+// an empty Set, so Knowledge/k1's `about: []` is absent from the live
+// response (and therefore absent from the fixture).
+func TestKnowledgeFixtureLiveReadBackConformance(t *testing.T) {
+	// Read the golden before setupCmdDB: that helper chdirs to a temp
+	// directory, so the repo-relative fixture path must be resolved first.
+	fixturePath := filepath.Join("..", "spec", "fixtures", "v1", "knowledge.json")
+	b, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read committed fixture: %v", err)
+	}
+	var want []map[string]any
+	if err := json.Unmarshal(b, &want); err != nil {
+		t.Fatalf("decode committed fixture: %v", err)
+	}
+
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	seedFixtureCorpus(t, c)
+
+	ts := httptest.NewServer(BuildMux(c, ""))
+	t.Cleanup(ts.Close)
+	got := getKnowledge(t, ts, "")
+
+	if !reflect.DeepEqual(got, want) {
+		gotJSON, _ := json.MarshalIndent(got, "", "  ")
+		wantJSON, _ := json.MarshalIndent(want, "", "  ")
+		t.Fatalf("live /knowledge does not match %s:\nlive:\n%s\nfixture:\n%s",
+			fixturePath, gotJSON, wantJSON)
 	}
 }

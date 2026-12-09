@@ -3,6 +3,7 @@ package internal
 import (
 	"regexp"
 	"sort"
+	"time"
 )
 
 // KnowledgeOptions is the /knowledge filter set (spec §3.2). Every field is
@@ -57,6 +58,25 @@ func woqlRegexp(pattern, stringVar, resultVar string) map[string]any {
 		"pattern": woqlLiteral(pattern),
 		"string":  woqlDataVar(stringVar),
 		"result":  woqlDataVar(resultVar)}
+}
+
+// validateKnowledgeQueryText rejects q values that must not reach the engine.
+// NUL is the observed breaker: it is valid URL/JSON data but terminates the
+// PCRE pattern's C string in TerminusDB, which answers HTTP 500. The other
+// ASCII control characters are rejected with it — a single-line search
+// parameter has no legitimate use for them and the regex path is the wrong
+// place to discover which ones the engine tolerates. The HTTP layer maps
+// errUnsafeKnowledgeQuery to 400 bad_request.
+func validateKnowledgeQueryText(q string) error {
+	for _, r := range q {
+		if r == 0 {
+			return sentinelErrorf(errUnsafeKnowledgeQuery, "q must not contain NUL")
+		}
+		if r < 0x20 || r == 0x7f {
+			return sentinelErrorf(errUnsafeKnowledgeQuery, "q must not contain control characters")
+		}
+	}
+	return nil
 }
 
 // knowledgeTextFilter is q's native pushdown: a case-insensitive literal
@@ -130,9 +150,14 @@ func knowledgeWoqlQuery(opts KnowledgeOptions, cutoff string) map[string]any {
 // the ref pin applied through the commit-addressed path (the same
 // local/commit/<id> form the other revision-aware reads use). Results are
 // assembled into full-document-plus-derived-context items and sorted
-// newest-first (at desc, id ascending tiebreak) — deterministic across
-// calls and independent of WOQL solution order.
+// newest-first by the parsed `at` instant (at desc, id ascending tiebreak) —
+// deterministic across calls and independent of WOQL solution order. q is
+// validated before any engine call: a NUL/control character answers
+// errUnsafeKnowledgeQuery (HTTP 400) rather than reaching PCRE.
 func CollectKnowledge(c *Client, opts KnowledgeOptions) ([]KnowledgeItem, error) {
+	if err := validateKnowledgeQueryText(opts.Query); err != nil {
+		return nil, err
+	}
 	cutoff := ""
 	if opts.Days > 0 {
 		cutoff = timeNowUTCAddDays(-opts.Days)
@@ -209,12 +234,33 @@ func buildKnowledgeItems(rows []knowledgeRow) []KnowledgeItem {
 	for _, item := range byID {
 		out = append(out, item)
 	}
+	newestFirst(out)
+	return out
+}
+
+// newestFirst orders knowledge items in place by parsed `at` instant
+// descending (newest first), with an ascending @id tiebreak for equal
+// instants. RFC3339 fractional seconds compare chronologically, not
+// lexically ("12:00:00.500Z" is later than "12:00:00Z"). Malformed
+// timestamps sort after valid ones, then lexically, so the order is total
+// and deterministic.
+func newestFirst(out []KnowledgeItem) {
 	sort.Slice(out, func(i, j int) bool {
 		ati, atj := str(out[i], "at"), str(out[j], "at")
-		if ati != atj {
-			return ati > atj // newest first
+		ti, erri := time.Parse(time.RFC3339, ati)
+		tj, errj := time.Parse(time.RFC3339, atj)
+		switch {
+		case erri == nil && errj == nil:
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+		case erri == nil:
+			return true // valid timestamps sort ahead of malformed ones
+		case errj == nil:
+			return false
+		case ati != atj:
+			return ati > atj // both malformed: lexical, deterministic
 		}
 		return idOf(out[i]) < idOf(out[j]) // deterministic id tiebreak
 	})
-	return out
 }

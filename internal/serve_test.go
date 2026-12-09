@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -524,6 +525,60 @@ func fixtureCorpusGraph(t *testing.T) GraphJSON {
 		corpus.knowledge, corpus.concepts, corpus.artifacts, corpus.repositories, corpus.identityEntries)
 }
 
+// seedFixtureCorpus posts the conformance corpus in dependency order:
+// referenced documents precede their referrers, and owned actors follow
+// their owners. Shared by the /knowledge and /timeline live-vs-fixture
+// conformance tests.
+func seedFixtureCorpus(t *testing.T, c *Client) {
+	t.Helper()
+	corpus := fixtureCorpus()
+	docs := make([]map[string]any, 0, len(corpus.actors)+len(corpus.identityEntries)+
+		len(corpus.repositories)+len(corpus.nameEntries)+len(corpus.projects)+
+		len(corpus.concepts)+len(corpus.sessions)+len(corpus.activities)+
+		len(corpus.artifacts)+len(corpus.knowledge))
+	for _, e := range corpus.identityEntries {
+		docs = append(docs, e.Raw())
+	}
+	// Actors with no operated_by owner first (hermes references jamie).
+	for _, a := range corpus.actors {
+		if a.OperatedBy() == "" {
+			docs = append(docs, a.Raw())
+		}
+	}
+	for _, a := range corpus.actors {
+		if a.OperatedBy() != "" {
+			docs = append(docs, a.Raw())
+		}
+	}
+	for _, r := range corpus.repositories {
+		docs = append(docs, r.Raw())
+	}
+	for _, e := range corpus.nameEntries {
+		docs = append(docs, e.Raw())
+	}
+	for _, p := range corpus.projects {
+		docs = append(docs, p.Raw())
+	}
+	for _, c := range corpus.concepts {
+		docs = append(docs, c.Raw())
+	}
+	for _, s := range corpus.sessions {
+		docs = append(docs, s.Raw())
+	}
+	for _, a := range corpus.artifacts {
+		docs = append(docs, a.Raw())
+	}
+	for _, a := range corpus.activities {
+		docs = append(docs, a.Raw())
+	}
+	for _, k := range corpus.knowledge {
+		docs = append(docs, k.Raw())
+	}
+	if _, err := c.Post(docs, "tester", "seed fixture corpus for live conformance", false); err != nil {
+		t.Fatalf("seed fixture corpus: %v", err)
+	}
+}
+
 // clusterFixtureVectorHits stubs the vector-index seam for cluster.json
 // (§3.3: fixtures are in-memory, no network). Each entry mirrors what
 // /api/search vector mode returns for that document's own embedded text —
@@ -601,6 +656,20 @@ func fixtureRevisions() []Commit {
 	}
 }
 
+// fixtureKnowledgeReadBackDoc renders a corpus Knowledge document in the shape
+// TerminusDB's ReadDocument returns. The engine does not persist an empty
+// Set, so a Knowledge written with `about: []` reads back with no `about`
+// property at all (verified live: Knowledge/k1). The fixture must pin the
+// read-back shape, not the writer's explicit empty array — otherwise the
+// golden claims a field the live response does not carry.
+func fixtureKnowledgeReadBackDoc(k Knowledge) map[string]any {
+	raw := k.Raw()
+	if len(k.About()) == 0 {
+		delete(raw, "about")
+	}
+	return raw
+}
+
 // writeFixturesTo renders the full §3.3 conformance fixture set into dir.
 // Deterministic: in-memory documents, fixed clock, no live server, no
 // network. Shared by the env-gated writer (TestWriteFixtures) and the
@@ -664,7 +733,10 @@ func writeFixturesTo(t *testing.T, dir string) {
 	}
 	knowledgeRows := make([]knowledgeRow, 0, len(corpus.knowledge))
 	for _, k := range corpus.knowledge {
-		row := knowledgeRow{doc: k.Raw()}
+		// Read-back semantics: an empty `about` Set is not stored by
+		// TerminusDB, so the live response omits the key; the fixture must
+		// do the same (see fixtureKnowledgeReadBackDoc).
+		row := knowledgeRow{doc: fixtureKnowledgeReadBackDoc(k)}
 		if a, ok := activityByID[k.DiscoveredIn()]; ok {
 			row.activity = a
 			if s, ok := sessionByID[str(a, "session")]; ok {
@@ -761,6 +833,47 @@ func TestFixtureDriftGuard(t *testing.T) {
 	}
 	for name := range seen {
 		t.Errorf("stray file in spec/fixtures/v1: %s (not in the §3.3 inventory)", name)
+	}
+}
+
+// TestTimelineFixtureLiveReadBackConformance is the /timeline counterpart of
+// TestKnowledgeFixtureLiveReadBackConformance: seed the fixture corpus into a
+// real database, read /timeline, and compare it to the committed golden. It
+// catches the read-back mismatch the in-memory renderer cannot see:
+// TerminusDB drops empty Sets, so the struct path must re-emit the required
+// mentions/produced/related_to/about fields as [] — never null or omitted.
+func TestTimelineFixtureLiveReadBackConformance(t *testing.T) {
+	// Read the golden before setupCmdDB: that helper chdirs to a temp
+	// directory, so the repo-relative fixture path must be resolved first.
+	fixturePath := filepath.Join("..", "spec", "fixtures", "v1", "timeline.json")
+	b, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read committed fixture: %v", err)
+	}
+	var want any
+	if err := json.Unmarshal(b, &want); err != nil {
+		t.Fatalf("decode committed fixture: %v", err)
+	}
+
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	seedFixtureCorpus(t, c)
+	ts := httptest.NewServer(BuildMux(c, ""))
+	t.Cleanup(ts.Close)
+
+	code, body := httpBody(t, ts.URL+"/api/v1/timeline?project=Project/xdmod")
+	if code != http.StatusOK {
+		t.Fatalf("GET /timeline: %d %s", code, body)
+	}
+	var got any
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode live /timeline: %v\n%s", err, body)
+	}
+	if !reflect.DeepEqual(got, want) {
+		gotJSON, _ := json.MarshalIndent(got, "", "  ")
+		wantJSON, _ := json.MarshalIndent(want, "", "  ")
+		t.Fatalf("live /timeline does not match %s:\nlive:\n%s\nfixture:\n%s",
+			fixturePath, gotJSON, wantJSON)
 	}
 }
 

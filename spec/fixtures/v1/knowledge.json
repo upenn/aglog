@@ -17,7 +17,6 @@
   {
     "@id": "Knowledge/k1",
     "@type": "Knowledge",
-    "about": [],
     "actors": [
       "Actor/hermes"
     ],

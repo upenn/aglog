@@ -15,6 +15,10 @@ var (
 	// ErrPredicateNotAllowed: link predicate outside the whitelist
 	// (→ 400 predicate_not_allowed).
 	ErrPredicateNotAllowed = errors.New("predicate not allowed")
+	// errUnsafeKnowledgeQuery: a request parameter is unsafe to pass to the engine
+	// (e.g. a NUL in /knowledge q, which reaches PCRE and answers 500)
+	// (→ 400 bad_request).
+	errUnsafeKnowledgeQuery = errors.New("invalid query")
 )
 
 // taggedError attaches a sentinel to a fully-formatted message without

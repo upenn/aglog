@@ -39,6 +39,47 @@ func TestConceptRawOmitsEmptyOptionals(t *testing.T) {
 	}
 }
 
+// TestRequiredSetReadBack pins the §3.2 read-back contract for the
+// struct-backed /timeline path: required Set-valued fields are always arrays,
+// even when TerminusDB's ReadDocument omitted an empty Set. The optional
+// Activity.actors set keeps its omission semantics.
+func TestRequiredSetReadBack(t *testing.T) {
+	a := parseActivity(map[string]any{"@id": "Activity/a1", "kind": "fix",
+		"summary": "s", "at": "2026-11-30T10:00:00Z", "session": "Session/s1"})
+	raw := a.Raw()
+	for _, key := range []string{"mentions", "produced", "related_to"} {
+		v, ok := raw[key].([]string)
+		if !ok || v == nil || len(v) != 0 {
+			t.Fatalf("Activity.Raw()[%q] = %#v, want non-nil empty []string", key, raw[key])
+		}
+	}
+	if _, ok := raw["actors"]; ok {
+		t.Fatal("Activity.Raw() must still omit an empty actors set")
+	}
+
+	k := parseKnowledge(map[string]any{"@id": "Knowledge/k1", "statement": "s",
+		"at": "2026-11-30T10:00:00Z"})
+	if v, ok := k.Raw()["about"].([]string); !ok || v == nil || len(v) != 0 {
+		t.Fatalf("Knowledge.Raw()[about] = %#v, want non-nil empty []string", k.Raw()["about"])
+	}
+
+	// Marshal must produce [] rather than null for the required sets.
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back map[string]any
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"mentions", "produced", "related_to"} {
+		arr, ok := back[key].([]any)
+		if !ok || arr == nil || len(arr) != 0 {
+			t.Fatalf("marshaled %s = %#v, want []", key, back[key])
+		}
+	}
+}
+
 func TestTypedFilters(t *testing.T) {
 	acts := []Activity{
 		parseActivity(map[string]any{"@id": "Activity/new", "at": "2026-11-29T10:00:00Z"}),

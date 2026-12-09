@@ -195,6 +195,24 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 		}
 		link(a.ID(), "part_of", a.PartOf())
 	}
+	// Link-set invariant (spec §3.2): an edge is emitted only when BOTH
+	// endpoints are in the node set. The scoped Project is the only Project
+	// node in a project graph, so this suppresses its co_mention edges to
+	// other projects and cross-project supersedes/parent/part_of/related_to
+	// links whose targets fell outside the scope — a dangling edge is never
+	// serialized. All Projects passes every document, so every link whose
+	// endpoints exist is unchanged.
+	nodeIDs := make(map[string]bool, len(g.Nodes))
+	for _, n := range g.Nodes {
+		nodeIDs[n.ID] = true
+	}
+	links := make([]Link, 0, len(g.Links))
+	for _, l := range g.Links {
+		if nodeIDs[l.Source] && nodeIDs[l.Target] {
+			links = append(links, l)
+		}
+	}
+	g.Links = links
 	return g
 }
 
@@ -220,6 +238,10 @@ type GraphOptions struct {
 // with a constant-round-trip probe (one Artifact-typed seed query + one
 // all-artifact-edges query, then a local BFS), then the main query filters
 // artifacts with a Member over those ids.
+//
+// Project scope is also link-scoped: Session.repository and Activity.actors
+// targets (plus their identities) are part of the subgraph, and BuildGraph
+// suppresses any link whose endpoint is not in the node set.
 //
 // Snapshot consistency: when opts.Ref is empty the head commit is resolved
 // ONCE here and every query (seed, edges, main) is pinned to that commit, so
@@ -320,12 +342,18 @@ func buildGraphFromDocs(docs []map[string]any) GraphJSON {
 //     about it
 //   - Artifact: the resolved object-closure id set (direct seeds plus the
 //     unbounded references|part_of reachability), as a Member filter
-//   - Repository: the scoped project's repositories rel and/or an in-scope
-//     artifact's repository rel
-//   - Actor: in-scope sessions' actor rel plus their operated_by owners (so
-//     no operated_by link dangles)
+//   - Repository: the scoped project's repositories rel, an in-scope
+//     session's repository rel, and/or an in-scope artifact's repository rel
+//   - Actor: in-scope sessions' actor rel plus their operated_by owners,
+//     in-scope activities' actors rel plus those actors' operated_by owners
+//     (so every Activity.actors / operated_by link resolves)
 //   - IdentityEntry: identities of those in-scope actors (Actor.identities)
 //   - Project: only the scoped project
+//
+// Every link BuildGraph emits has both endpoints in the node set: the
+// scoped Project's co_mention edges to other projects and cross-project
+// typed links (supersedes/parent/part_of/related_to) whose targets are out
+// of scope are suppressed by the BuildGraph link-set invariant.
 //
 // The scope subqueries reuse the project scope of the typed branches. The
 // days window stays exactly where it was — on the Activity/Knowledge
@@ -385,19 +413,28 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 		// Member filter — no PathPlus simple-path enumeration.
 		artifactConds = append(artifactConds, artifactScope("D", p))
 
-		// Repository: the scoped project's repositories rel, plus the
+		// Repository: the scoped project's repositories rel, an in-scope
+		// session's repository (Session.repository — the session branch
+		// renders that edge, so its target must be in scope), plus the
 		// repository of any in-scope artifact (direct references and the
 		// migration-007 object closure — so no artifact→repository link
 		// dangles).
 		repoConds = append(repoConds, woqlOr(
 			woqlTriple(woqlNodeConst(p), woqlNodeConst("repositories"), woqlValueVar("D")),
 			woqlAnd(
+				woqlTriple(woqlNodeVar("SR"), woqlNodeConst("repository"), woqlValueVar("D")),
+				woqlTriple(woqlNodeVar("SR"), woqlNodeConst("project"), woqlValueNode(p)),
+			),
+			woqlAnd(
 				woqlTriple(woqlNodeVar("RA"), woqlNodeConst("repository"), woqlValueVar("D")),
 				artifactScope("RA", p),
 			),
 		))
 
-		// Actor: in-scope sessions' actor rel plus their operated_by owners.
+		// Actor: in-scope sessions' actor rel, their operated_by owners, the
+		// actors of in-scope activities (the Activity.actors deviation edges
+		// BuildGraph renders), and those activity actors' operated_by owners
+		// (so every tenancy edge resolves inside the node set too).
 		actorConds = append(actorConds, woqlOr(
 			woqlAnd(
 				woqlTriple(woqlNodeVar("SA"), woqlNodeConst("actor"), woqlValueVar("D")),
@@ -408,10 +445,18 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 				woqlTriple(woqlNodeVar("SO"), woqlNodeConst("project"), woqlValueNode(p)),
 				woqlTriple(woqlNodeVar("SOA"), woqlNodeConst("operated_by"), woqlValueVar("D")),
 			),
+			graphScopeAnd(
+				woqlTriple(woqlNodeVar("AA"), woqlNodeConst("actors"), woqlValueVar("D")),
+				graphScopeActivity("AA", "AAS", p)),
+			graphScopeAnd(
+				woqlTriple(woqlNodeVar("AOO"), woqlNodeConst("actors"), woqlValueVar("AOA")),
+				append(graphScopeActivity("AOO", "AOOS", p),
+					woqlTriple(woqlNodeVar("AOA"), woqlNodeConst("operated_by"), woqlValueVar("D")))),
 		))
 
-		// IdentityEntry: identities of the in-scope actors (session actors
-		// plus operated_by owners) via the Actor.identities relation.
+		// IdentityEntry: identities of every in-scope actor (session actors
+		// and their owners, activity actors and their owners) via the
+		// Actor.identities relation.
 		identityConds = append(identityConds, woqlOr(
 			woqlAnd(
 				woqlTriple(woqlNodeVar("IS"), woqlNodeConst("actor"), woqlValueVar("IA")),
@@ -424,6 +469,15 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 				woqlTriple(woqlNodeVar("IOA"), woqlNodeConst("operated_by"), woqlValueVar("IOW")),
 				woqlTriple(woqlNodeVar("IOW"), woqlNodeConst("identities"), woqlValueVar("D")),
 			),
+			graphScopeAnd(
+				woqlTriple(woqlNodeVar("IAA"), woqlNodeConst("actors"), woqlValueVar("IAE")),
+				append(graphScopeActivity("IAA", "IAAS", p),
+					woqlTriple(woqlNodeVar("IAE"), woqlNodeConst("identities"), woqlValueVar("D")))),
+			graphScopeAnd(
+				woqlTriple(woqlNodeVar("IOAA"), woqlNodeConst("actors"), woqlValueVar("IOAE")),
+				append(graphScopeActivity("IOAA", "IOAAS", p),
+					woqlTriple(woqlNodeVar("IOAE"), woqlNodeConst("operated_by"), woqlValueVar("IOAW")),
+					woqlTriple(woqlNodeVar("IOAW"), woqlNodeConst("identities"), woqlValueVar("D")))),
 		))
 	}
 	if cutoff != "" {

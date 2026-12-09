@@ -45,6 +45,7 @@
       ],
       "outcome": "ok",
       "produced": [],
+      "related_to": [],
       "session": "Session/s1",
       "summary": "fixed parser regex"
     },
@@ -97,6 +98,7 @@
       ],
       "outcome": "ok",
       "produced": [],
+      "related_to": [],
       "session": "Session/s1",
       "summary": "pair review of csv export with jamie (human co-author)"
     }
