@@ -493,7 +493,7 @@ func TestBuildGraphParentLink(t *testing.T) {
 // amendment): a session seeded with --parent-session must render from the
 // real server as {source: <child>, target: <parent>, rel: "parent"} — the
 // parent rides in the session branch's ReadDocument, so only the link
-// builder decides — and no rel outside the 13-rel normative set may leak.
+// builder decides — and no rel outside the 21-rel normative set may leak.
 func TestFetchGraphParentLinkLive(t *testing.T) {
 	setupCmdDB(t)
 	if err := CmdSession([]string{"start", "--actor", "hermes", "--project", "Parent Graph"}); err != nil {
@@ -515,7 +515,10 @@ func TestFetchGraphParentLinkLive(t *testing.T) {
 		"actor": true, "project": true, "session": true, "part_of": true,
 		"mentions": true, "produced": true, "related_to": true,
 		"discovered_in": true, "about": true, "supersedes": true,
-		"repositories": true, "repository": true, "parent": true, // 13 rels (§3.2)
+		"repositories": true, "repository": true, "parent": true,
+		"actors": true, "co_mention": true, "operated_by": true,
+		"references": true, "provider": true, "model": true,
+		"activity": true, "instance_of": true, // 21 rels (§3.2)
 	}
 	seen := false
 	for _, l := range g.Links {
@@ -570,6 +573,9 @@ func TestBuildGraphRepository(t *testing.T) {
 		"discovered_in": true, "about": true, "supersedes": true,
 		"repositories": true, "repository": true,
 		"parent": true, // 13th rel (spec §3.2 amendment): Session→Session delegation
+		"actors": true, "co_mention": true, "operated_by": true,
+		"references": true, "provider": true, "model": true,
+		"activity": true, "instance_of": true, // 21-rel normative set
 	}
 	for _, l := range g.Links {
 		if !allowedRels[l.Rel] {
@@ -593,13 +599,14 @@ func TestBuildGraphRepository(t *testing.T) {
 // as a Gte over a typed xsd:dateTime literal.
 func TestGraphWoqlQueryAST(t *testing.T) {
 	testClosure := []string{"Artifact/a1", "Artifact/a2"}
-	// no filters: 9 plain branches (7 document types + Repository, Task 18e,
-	// + IdentityEntry, migration 006 — the handle entries materialize into
-	// Actor nodes, never graph nodes)
+	// no filters: 13 plain branches (7 document types + Repository, Task
+	// 18e, + IdentityEntry, migration 006 — the handle entries materialize
+	// into Actor nodes, never graph nodes — + the four migration-008
+	// shared model-telemetry classes)
 	q := graphWoqlQuery(GraphOptions{}, "", nil)
 	ors := q["or"].([]map[string]any)
-	if len(ors) != 9 {
-		t.Fatalf("expected 9 type branches, got %d", len(ors))
+	if len(ors) != 13 {
+		t.Fatalf("expected 13 type branches, got %d", len(ors))
 	}
 	first := ors[0]["and"].([]map[string]any)
 	if first[0]["@type"] != "Triple" || first[len(first)-1]["@type"] != "ReadDocument" {
@@ -622,18 +629,28 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 		ninth[len(ninth)-1]["@type"] != "ReadDocument" || len(ninth) != 2 {
 		t.Fatalf("9th branch must be plain IdentityEntry (isa + read): %v", ninth)
 	}
+	// 10th-13th branches (migration 008): Provider, Model, ModelUsage and
+	// AgentHarness — plain (isa + read) for All-Projects, so unlinked
+	// globals are discoverable.
+	for i, class := range []string{"Provider", "Model", "ModelUsage", "AgentHarness"} {
+		branch := ors[9+i]["and"].([]map[string]any)
+		if branch[0]["object"].(map[string]any)["node"] != "@schema:"+class ||
+			branch[len(branch)-1]["@type"] != "ReadDocument" || len(branch) != 2 {
+			t.Fatalf("branch %d must be plain %s (isa + read): %v", 9+i, class, branch)
+		}
+	}
 
 	// project filter: session branch pins project, activity/knowledge chain through S/A
 	q = graphWoqlQuery(GraphOptions{ProjectID: "Project/p1"}, "", testClosure)
 	ors = q["or"].([]map[string]any)
-	if len(ors) != 9 {
-		t.Fatalf("expected 9 type branches, got %d", len(ors))
+	if len(ors) != 13 {
+		t.Fatalf("expected 13 type branches, got %d", len(ors))
 	}
 	branchConds := func(i int) []map[string]any {
 		return ors[i]["and"].([]map[string]any)
 	}
 	// branch order: Agent(0) Project(1) Session(2) Activity(3) Knowledge(4) Concept(5) Artifact(6)
-	// Repository(7) IdentityEntry(8)
+	// Repository(7) IdentityEntry(8) Provider(9) Model(10) ModelUsage(11) AgentHarness(12)
 	// sessions branch: Triple(D, project, "Project/p1")
 	sess := branchConds(2)
 	proj := sess[1]["object"].(map[string]any)
@@ -761,6 +778,35 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 		t.Fatalf("identity branch must have 4 disjuncts: %v", identityOr)
 	}
 
+	// Migration-008 branches: project-scoped reachability, never the
+	// whole global set.
+	providerBranch := branchConds(9)
+	if len(providerBranch) != 8 ||
+		providerBranch[1]["object"].(map[string]any)["node"] != "@schema:Model" ||
+		providerBranch[2]["predicate"].(map[string]any)["node"] != "provider" {
+		t.Fatalf("provider branch must be reached through Model.provider: %v", providerBranch)
+	}
+	modelBranch := branchConds(10)
+	if len(modelBranch) != 6 ||
+		modelBranch[1]["object"].(map[string]any)["node"] != "@schema:ModelUsage" ||
+		modelBranch[2]["predicate"].(map[string]any)["node"] != "model" {
+		t.Fatalf("model branch must be reached through ModelUsage.model: %v", modelBranch)
+	}
+	usageBranch := branchConds(11)
+	if len(usageBranch) != 4 ||
+		usageBranch[1]["predicate"].(map[string]any)["node"] != "session" {
+		t.Fatalf("model-usage branch must be scoped through its session: %v", usageBranch)
+	}
+	harnessBranch := branchConds(12)
+	if len(harnessBranch) != 3 {
+		t.Fatalf("harness branch must carry actor-scope conditions: %v", harnessBranch)
+	}
+	harnessAnd := harnessBranch[1]["and"].([]map[string]any)
+	if len(harnessAnd) != 2 || harnessAnd[0]["@type"] != "Or" ||
+		harnessAnd[1]["predicate"].(map[string]any)["node"] != "instance_of" {
+		t.Fatalf("harness branch must be an in-scope actor's instance_of: %v", harnessBranch)
+	}
+
 	// project + days: the days window stays on Activity/Knowledge only —
 	// untyped-node scope disjuncts carry no days condition (spec: days
 	// limits Activity/Knowledge nodes; untyped nodes are not windowed).
@@ -783,6 +829,14 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 			if lastHasGte(d) {
 				t.Fatalf("branch %d disjunct %d must not carry a days condition: %v", i, j, d)
 			}
+		}
+	}
+	// Migration-008 branches are also unwindowed (days limits
+	// Activity/Knowledge nodes only; ModelUsage.at is never windowed).
+	for _, i := range []int{9, 10, 11, 12} {
+		branchJSON, _ := json.Marshal(ors[i])
+		if strings.Contains(string(branchJSON), `"@type":"Gte"`) {
+			t.Fatalf("branch %d must not carry a days condition: %s", i, branchJSON)
 		}
 	}
 	// The artifact branch is a Member filter now; it must carry neither a
@@ -815,7 +869,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	// unfiltered branches must NOT carry a days condition
 	q = graphWoqlQuery(GraphOptions{}, "2026-11-24T12:00:00Z", nil)
 	ors = q["or"].([]map[string]any)
-	for _, i := range []int{0, 1, 2, 5, 6, 7, 8} {
+	for _, i := range []int{0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12} {
 		if conds := ors[i]["and"].([]map[string]any); len(conds) != 2 {
 			t.Fatalf("branch %d must stay unfiltered: %v", i, conds)
 		}
@@ -1077,7 +1131,10 @@ func TestFetchGraphProjectScopeLinkTargetInclusionLive(t *testing.T) {
 // TestFetchGraphRepositoryLive is the Task 18e live parity gate: a seeded
 // repo + the three edge kinds must come back from the real server as a
 // Repository node with the right label, all three link kinds present, and
-// no node/link kinds leaked beyond the 8-kind contract.
+// no node kinds beyond the expected fixture set. Migration 008 adds
+// AgentHarness here because session start derives a harness for the agent
+// actor; Provider/Model/ModelUsage stay absent because no model/provider
+// was supplied.
 func TestFetchGraphRepositoryLive(t *testing.T) {
 	setupCmdDB(t)
 	if err := CmdSession([]string{"start", "--actor", "hermes", "--project", "Repo Graph",
@@ -1120,10 +1177,10 @@ func TestFetchGraphRepositoryLive(t *testing.T) {
 		t.Fatalf("repo node must be kind Repository, label = name, got %+v", repoNode)
 	}
 	wantKinds := map[string]bool{"Actor": true, "Project": true, "Session": true,
-		"Activity": true, "Artifact": true, "Repository": true}
+		"Activity": true, "Artifact": true, "Repository": true, "AgentHarness": true}
 	for k := range kinds {
 		if !wantKinds[k] {
-			t.Fatalf("leaked node kind %q (allowed: 8 kinds, no Knowledge/AglogQuery here)", k)
+			t.Fatalf("leaked node kind %q (12-type normative set; fixture expects 7): %v", k, kinds)
 		}
 	}
 	for k := range wantKinds {

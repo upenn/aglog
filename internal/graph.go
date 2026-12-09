@@ -11,10 +11,9 @@ type Node struct {
 	ID    string `json:"id"`
 	Type  string `json:"type"`
 	Label string `json:"label"`
-	// Kind (migration 007) is the Artifact's namespaced type
-	// discriminator (aws:ec2:instance, ...), projected only for
-	// Artifact nodes that carry one. omitempty keeps every other
-	// node shape byte-identical.
+	// Kind is the namespaced type discriminator projected for Artifact
+	// nodes (migration 007) and the optional provider kind (migration
+	// 008). omitempty keeps every other node shape byte-identical.
 	Kind string `json:"kind,omitempty"`
 	// Identities materialize on Actor nodes only (migration 006): the
 	// handles with their contexts — the identity display the client
@@ -25,6 +24,38 @@ type Node struct {
 	// whose context this agent runs in. Also rendered as an operated_by
 	// link; "" omits the field.
 	OperatedBy string `json:"operated_by,omitempty"`
+	// InstanceOf (migration 008) is the AgentHarness this agent actor runs.
+	// Also rendered as an instance_of link; "" omits the field.
+	InstanceOf string `json:"instance_of,omitempty"`
+	// Endpoint (migration 008) is the Provider's optional non-secret
+	// endpoint metadata; "" omits the field.
+	Endpoint string `json:"endpoint,omitempty"`
+	// Provider (migration 008) is the materialized provider id on a Model
+	// node; "" omits the field.
+	Provider string `json:"provider,omitempty"`
+	// Model, Session, At, Activity and ReasoningLevel (migration 008) are
+	// the ModelUsage payload: model/session/at are required, activity and
+	// reasoning_level optional. Telemetry is deliberately NOT projected.
+	Model          string `json:"model,omitempty"`
+	Session        string `json:"session,omitempty"`
+	At             string `json:"at,omitempty"`
+	Activity       string `json:"activity,omitempty"`
+	ReasoningLevel string `json:"reasoning_level,omitempty"`
+}
+
+// GraphExtra carries the migration-008 typed documents into BuildGraph.
+// Provider/Model/ModelUsage/AgentHarness are additive node kinds; keeping
+// them in one typed struct preserves the existing BuildGraph signature via
+// a variadic parameter (no raw map handling). ProjectScoped selects the
+// link-scoped projection used by /graph?project=...: Provider/Model are
+// reached only through in-scope ModelUsage records and AgentHarness only
+// through in-scope Actor.instance_of; unlinked globals are excluded.
+type GraphExtra struct {
+	Providers      []Provider
+	Models         []Model
+	ModelUsages    []ModelUsage
+	AgentHarnesses []AgentHarness
+	ProjectScoped  bool
 }
 
 // NodeIdentity is one materialized identity handle on an Actor node
@@ -56,7 +87,17 @@ type GraphJSON struct {
 // operated_by tenancy edge renders as the 16th link predicate.
 func BuildGraph(actors []Actor, projects []Project, sessions []Session, activities []Activity,
 	knowledge []Knowledge, concepts []Concept, artifacts []Artifact, repositories []Repository,
-	identityEntries []IdentityEntry) GraphJSON {
+	identityEntries []IdentityEntry, extras ...GraphExtra) GraphJSON {
+	// Merge the variadic typed extras. ProjectScoped is sticky: any caller
+	// asking for the link-scoped projection gets it.
+	var extra GraphExtra
+	for _, e := range extras {
+		extra.Providers = append(extra.Providers, e.Providers...)
+		extra.Models = append(extra.Models, e.Models...)
+		extra.ModelUsages = append(extra.ModelUsages, e.ModelUsages...)
+		extra.AgentHarnesses = append(extra.AgentHarnesses, e.AgentHarnesses...)
+		extra.ProjectScoped = extra.ProjectScoped || e.ProjectScoped
+	}
 	g := GraphJSON{Nodes: []Node{}, Links: []Link{}}
 	add := func(doc Document, label string) {
 		g.Nodes = append(g.Nodes, Node{ID: doc.ID(), Type: doc.Type(), Label: label})
@@ -69,7 +110,7 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 		entryByID[e.ID()] = e
 	}
 	for _, a := range actors {
-		n := Node{ID: a.ID(), Type: a.Type(), Label: a.Name(), OperatedBy: a.OperatedBy()}
+		n := Node{ID: a.ID(), Type: a.Type(), Label: a.Name(), OperatedBy: a.OperatedBy(), InstanceOf: a.InstanceOf()}
 		for _, eid := range a.Identities() {
 			if e, ok := entryByID[eid]; ok {
 				n.Identities = append(n.Identities, NodeIdentity{Handle: e.Handle(), Context: e.Context()})
@@ -111,6 +152,105 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 		add(r, r.Name()) // 8th node kind (Task 18e): label = canonical name
 	}
 
+	// --- Migration-008 node selection -------------------------------
+	// Base node ids are the pre-008 nodes already appended; they decide
+	// ModelUsage presence before the new nodes are added.
+	baseNodeIDs := make(map[string]bool, len(g.Nodes))
+	for _, n := range g.Nodes {
+		baseNodeIDs[n.ID] = true
+	}
+	// modelNameByID resolves the ModelUsage label even when the model node
+	// itself is out of scope (label = model name, fallback model id).
+	modelNameByID := make(map[string]string, len(extra.Models))
+	for _, m := range extra.Models {
+		modelNameByID[m.ID()] = m.Name()
+	}
+	usages := make([]ModelUsage, 0, len(extra.ModelUsages))
+	for _, u := range extra.ModelUsages {
+		// In every /graph read a usage is present only when its session and
+		// optional activity are in the payload. ModelUsage.at is NOT
+		// windowed: a session-level usage follows its session, while an
+		// activity-linked usage follows its activity (which is day-filtered).
+		if !baseNodeIDs[u.SessionID()] {
+			continue
+		}
+		if u.ActivityID() != "" && !baseNodeIDs[u.ActivityID()] {
+			continue
+		}
+		usages = append(usages, u)
+	}
+	models := extra.Models
+	providers := extra.Providers
+	harnesses := extra.AgentHarnesses
+	if extra.ProjectScoped {
+		// Model is reached only through an in-scope usage; its required
+		// Provider rides along. Unlinked globals are excluded.
+		usedModels := make(map[string]bool, len(usages))
+		for _, u := range usages {
+			usedModels[u.ModelID()] = true
+		}
+		scopedModels := make([]Model, 0, len(models))
+		for _, m := range models {
+			if usedModels[m.ID()] {
+				scopedModels = append(scopedModels, m)
+			}
+		}
+		models = scopedModels
+		usedProviders := make(map[string]bool, len(models))
+		for _, m := range models {
+			if m.ProviderID() != "" {
+				usedProviders[m.ProviderID()] = true
+			}
+		}
+		scopedProviders := make([]Provider, 0, len(providers))
+		for _, p := range providers {
+			if usedProviders[p.ID()] {
+				scopedProviders = append(scopedProviders, p)
+			}
+		}
+		providers = scopedProviders
+		// AgentHarness is reached only through an in-scope actor's
+		// instance_of (the actor set already carries the existing actor
+		// scope: session actors, activity actors, direct owners).
+		usedHarnesses := make(map[string]bool)
+		for _, a := range actors {
+			if a.InstanceOf() != "" {
+				usedHarnesses[a.InstanceOf()] = true
+			}
+		}
+		scopedHarnesses := make([]AgentHarness, 0, len(harnesses))
+		for _, h := range harnesses {
+			if usedHarnesses[h.ID()] {
+				scopedHarnesses = append(scopedHarnesses, h)
+			}
+		}
+		harnesses = scopedHarnesses
+	}
+	for _, p := range providers {
+		g.Nodes = append(g.Nodes, Node{
+			ID: p.ID(), Type: p.Type(), Label: p.Name(), Endpoint: p.Endpoint(), Kind: p.Kind(),
+		})
+	}
+	for _, m := range models {
+		g.Nodes = append(g.Nodes, Node{
+			ID: m.ID(), Type: m.Type(), Label: m.Name(), Provider: m.ProviderID(),
+		})
+	}
+	for _, u := range usages {
+		label := modelNameByID[u.ModelID()]
+		if label == "" {
+			label = u.ModelID()
+		}
+		g.Nodes = append(g.Nodes, Node{
+			ID: u.ID(), Type: u.Type(), Label: label,
+			Model: u.ModelID(), Session: u.SessionID(), At: u.At(),
+			Activity: u.ActivityID(), ReasoningLevel: u.ReasoningLevel(),
+		})
+	}
+	for _, h := range harnesses {
+		g.Nodes = append(g.Nodes, Node{ID: h.ID(), Type: h.Type(), Label: h.Name()})
+	}
+
 	link := func(subject, pred, object string) {
 		if subject != "" && object != "" {
 			g.Links = append(g.Links, Link{Source: subject, Target: object, Rel: pred})
@@ -120,6 +260,9 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 	// the agent and the human whose context it runs in.
 	for _, a := range actors {
 		link(a.ID(), "operated_by", a.OperatedBy())
+		// 21st link predicate (migration 008): the AgentHarness this agent
+		// actor runs. Structural, not curatable via /link.
+		link(a.ID(), "instance_of", a.InstanceOf())
 	}
 	for _, s := range sessions {
 		link(s.ID(), "actor", s.ActorID())
@@ -194,6 +337,18 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 			link(a.ID(), "references", t)
 		}
 		link(a.ID(), "part_of", a.PartOf())
+	}
+	// Migration-008 structural edges. ModelUsage has NO provider edge: its
+	// provider is reached only through the referenced Model. The optional
+	// activity edge is emitted only when set; the endpoint invariant below
+	// suppresses it if the activity is outside the payload.
+	for _, m := range models {
+		link(m.ID(), "provider", m.ProviderID())
+	}
+	for _, u := range usages {
+		link(u.ID(), "model", u.ModelID())
+		link(u.ID(), "session", u.SessionID())
+		link(u.ID(), "activity", u.ActivityID())
 	}
 	// Link-set invariant (spec §3.2): an edge is emitted only when BOTH
 	// endpoints are in the node set. The scoped Project is the only Project
@@ -284,13 +439,16 @@ func fetchGraph(opts GraphOptions, head func() (string, error), query graphQuery
 	if err != nil {
 		return GraphJSON{}, err
 	}
-	return buildGraphFromDocs(woqlDocsFromBindings(bindings)), nil
+	return buildGraphFromDocs(woqlDocsFromBindings(bindings), opts.ProjectID != ""), nil
 }
 
 // buildGraphFromDocs parses the document bindings into typed documents and
 // flattens them into the node-link wire shape. Split out of FetchGraph so
 // tests can run the same assembly over a legacy/reference query's bindings.
-func buildGraphFromDocs(docs []map[string]any) GraphJSON {
+// projectScoped is variadic to keep existing callers compiling; it selects
+// the link-scoped migration-008 projection (reached Provider/Model/harness
+// nodes only) used by /graph?project=....
+func buildGraphFromDocs(docs []map[string]any, projectScoped ...bool) GraphJSON {
 	var actors []Actor
 	var projects []Project
 	var sessions []Session
@@ -300,6 +458,10 @@ func buildGraphFromDocs(docs []map[string]any) GraphJSON {
 	var artifacts []Artifact
 	var repositories []Repository
 	var identityEntries []IdentityEntry
+	var providers []Provider
+	var models []Model
+	var modelUsages []ModelUsage
+	var agentHarnesses []AgentHarness
 	for _, d := range docs {
 		switch typeOf(d) {
 		case "Actor":
@@ -320,10 +482,22 @@ func buildGraphFromDocs(docs []map[string]any) GraphJSON {
 			repositories = append(repositories, parseRepository(d))
 		case "IdentityEntry":
 			identityEntries = append(identityEntries, parseIdentityEntry(d))
+		case "Provider":
+			providers = append(providers, parseProvider(d))
+		case "Model":
+			models = append(models, parseModel(d))
+		case "ModelUsage":
+			modelUsages = append(modelUsages, parseModelUsage(d))
+		case "AgentHarness":
+			agentHarnesses = append(agentHarnesses, parseAgentHarness(d))
 		}
 	}
+	scoped := len(projectScoped) > 0 && projectScoped[0]
 	return BuildGraph(actors, projects, sessions, activities, knowledge, concepts, artifacts,
-		repositories, identityEntries)
+		repositories, identityEntries, GraphExtra{
+			Providers: providers, Models: models, ModelUsages: modelUsages,
+			AgentHarnesses: agentHarnesses, ProjectScoped: scoped,
+		})
 }
 
 // graphWoqlQuery builds the FetchGraph pattern query. Filter semantics are
@@ -349,6 +523,13 @@ func buildGraphFromDocs(docs []map[string]any) GraphJSON {
 //     (so every Activity.actors / operated_by link resolves)
 //   - IdentityEntry: identities of those in-scope actors (Actor.identities)
 //   - Project: only the scoped project
+//   - ModelUsage: usages of in-scope sessions; BuildGraph then keeps only
+//     those whose optional activity is also in the payload (the days window
+//     filters Activity nodes; ModelUsage.at itself is never windowed)
+//   - Model/Provider: candidates reached from in-scope usages; BuildGraph
+//     keeps the ModelUsage→Model→Provider closure of the usages that survive
+//   - AgentHarness: instance_of of an in-scope Actor (same actor scope as
+//     the Actor branch)
 //
 // Every link BuildGraph emits has both endpoints in the node set: the
 // scoped Project's co_mention edges to other projects and cross-project
@@ -377,6 +558,7 @@ func graphWoqlQuery(opts GraphOptions, cutoff string, artifactClosure []string) 
 func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactScope func(v, projectID string) map[string]any) map[string]any {
 	var sessConds, actConds, knConds []map[string]any
 	var actorConds, projectConds, conceptConds, artifactConds, repoConds, identityConds []map[string]any
+	var providerConds, modelConds, modelUsageConds, harnessConds []map[string]any
 	if opts.ProjectID != "" {
 		p := opts.ProjectID
 		sessConds = append(sessConds,
@@ -435,24 +617,7 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 		// actors of in-scope activities (the Activity.actors deviation edges
 		// BuildGraph renders), and those activity actors' operated_by owners
 		// (so every tenancy edge resolves inside the node set too).
-		actorConds = append(actorConds, woqlOr(
-			woqlAnd(
-				woqlTriple(woqlNodeVar("SA"), woqlNodeConst("actor"), woqlValueVar("D")),
-				woqlTriple(woqlNodeVar("SA"), woqlNodeConst("project"), woqlValueNode(p)),
-			),
-			woqlAnd(
-				woqlTriple(woqlNodeVar("SO"), woqlNodeConst("actor"), woqlValueVar("SOA")),
-				woqlTriple(woqlNodeVar("SO"), woqlNodeConst("project"), woqlValueNode(p)),
-				woqlTriple(woqlNodeVar("SOA"), woqlNodeConst("operated_by"), woqlValueVar("D")),
-			),
-			graphScopeAnd(
-				woqlTriple(woqlNodeVar("AA"), woqlNodeConst("actors"), woqlValueVar("D")),
-				graphScopeActivity("AA", "AAS", p)),
-			graphScopeAnd(
-				woqlTriple(woqlNodeVar("AOO"), woqlNodeConst("actors"), woqlValueVar("AOA")),
-				append(graphScopeActivity("AOO", "AOOS", p),
-					woqlTriple(woqlNodeVar("AOA"), woqlNodeConst("operated_by"), woqlValueVar("D")))),
-		))
+		actorConds = append(actorConds, graphActorScope("D", p))
 
 		// IdentityEntry: identities of every in-scope actor (session actors
 		// and their owners, activity actors and their owners) via the
@@ -479,6 +644,40 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 					woqlTriple(woqlNodeVar("IOAE"), woqlNodeConst("operated_by"), woqlValueVar("IOAW")),
 					woqlTriple(woqlNodeVar("IOAW"), woqlNodeConst("identities"), woqlValueVar("D")))),
 		))
+
+		// ModelUsage: every usage of an in-scope session is a candidate.
+		// Activity-linked usages whose activity is outside the payload are
+		// removed by BuildGraph's node-set rule, so a windowed graph never
+		// renders a usage without its activity; days never applies to
+		// ModelUsage.at.
+		modelUsageConds = append(modelUsageConds,
+			woqlTriple(woqlNodeVar("D"), woqlNodeConst("session"), woqlValueVar("MUS")),
+			woqlTriple(woqlNodeVar("MUS"), woqlNodeConst("project"), woqlValueNode(p)))
+
+		// Model: referenced by a usage of an in-scope session. BuildGraph
+		// then keeps only models reached by an actually-included usage, so
+		// an out-of-window activity's model does not linger.
+		modelConds = append(modelConds,
+			woqlTriple(woqlNodeVar("MMU"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:ModelUsage")),
+			woqlTriple(woqlNodeVar("MMU"), woqlNodeConst("model"), woqlValueVar("D")),
+			woqlTriple(woqlNodeVar("MMU"), woqlNodeConst("session"), woqlValueVar("MMS")),
+			woqlTriple(woqlNodeVar("MMS"), woqlNodeConst("project"), woqlValueNode(p)))
+
+		// Provider: the provider of a model referenced by an in-scope usage.
+		providerConds = append(providerConds,
+			woqlTriple(woqlNodeVar("PM"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:Model")),
+			woqlTriple(woqlNodeVar("PM"), woqlNodeConst("provider"), woqlValueVar("D")),
+			woqlTriple(woqlNodeVar("PMU"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:ModelUsage")),
+			woqlTriple(woqlNodeVar("PMU"), woqlNodeConst("model"), woqlValueVar("PM")),
+			woqlTriple(woqlNodeVar("PMU"), woqlNodeConst("session"), woqlValueVar("PMS")),
+			woqlTriple(woqlNodeVar("PMS"), woqlNodeConst("project"), woqlValueNode(p)))
+
+		// AgentHarness: reached only through an in-scope actor's
+		// instance_of. The actor scope is the same one the Actor branch uses.
+		harnessConds = append(harnessConds, woqlAnd(
+			graphActorScope("HA", p),
+			woqlTriple(woqlNodeVar("HA"), woqlNodeConst("instance_of"), woqlValueVar("D")),
+		))
 	}
 	if cutoff != "" {
 		actConds = append(actConds, woqlAtAfter(cutoff))
@@ -498,6 +697,13 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 		// the class answers an empty branch (probed: the pattern simply
 		// has no solutions, no error).
 		woqlDocBranch("IdentityEntry", identityConds...),
+		// Migration-008 shared model-telemetry classes. All-Projects leaves
+		// them unconditional (unlinked globals included); project scope
+		// narrows them to nodes reached by in-scope usages/actors.
+		woqlDocBranch("Provider", providerConds...),
+		woqlDocBranch("Model", modelConds...),
+		woqlDocBranch("ModelUsage", modelUsageConds...),
+		woqlDocBranch("AgentHarness", harnessConds...),
 	)
 }
 
@@ -512,6 +718,34 @@ func graphScopeActivity(actVar, sessVar, projectID string) []map[string]any {
 		woqlTriple(woqlNodeVar(actVar), woqlNodeConst("session"), woqlValueVar(sessVar)),
 		woqlTriple(woqlNodeVar(sessVar), woqlNodeConst("project"), woqlValueNode(projectID)),
 	}
+}
+
+// graphActorScope binds actorVar to the project's actor scope: in-scope
+// session actors, their direct operated_by owners, targets of in-scope
+// Activity.actors sets, and those activity actors' direct operated_by
+// owners. It is shared by the Actor branch and the AgentHarness branch (a
+// harness is reachable only through an in-scope Actor.instance_of). The
+// internal join variable names are fixed; actorVar must not collide with
+// them (the callers use D and HA).
+func graphActorScope(actorVar, projectID string) map[string]any {
+	return woqlOr(
+		woqlAnd(
+			woqlTriple(woqlNodeVar("SA"), woqlNodeConst("actor"), woqlValueVar(actorVar)),
+			woqlTriple(woqlNodeVar("SA"), woqlNodeConst("project"), woqlValueNode(projectID)),
+		),
+		woqlAnd(
+			woqlTriple(woqlNodeVar("SO"), woqlNodeConst("actor"), woqlValueVar("SOA")),
+			woqlTriple(woqlNodeVar("SO"), woqlNodeConst("project"), woqlValueNode(projectID)),
+			woqlTriple(woqlNodeVar("SOA"), woqlNodeConst("operated_by"), woqlValueVar(actorVar)),
+		),
+		graphScopeAnd(
+			woqlTriple(woqlNodeVar("AA"), woqlNodeConst("actors"), woqlValueVar(actorVar)),
+			graphScopeActivity("AA", "AAS", projectID)),
+		graphScopeAnd(
+			woqlTriple(woqlNodeVar("AOO"), woqlNodeConst("actors"), woqlValueVar("AOA")),
+			append(graphScopeActivity("AOO", "AOOS", projectID),
+				woqlTriple(woqlNodeVar("AOA"), woqlNodeConst("operated_by"), woqlValueVar(actorVar)))),
+	)
 }
 
 // graphScopeKnowledge binds knVar to knowledge in the project's scope —
