@@ -16,10 +16,25 @@ Usage:
                                                aglog migrate 007 first)
   aglog migrate list                             registry vs applied migrations
   aglog migrate <id> [--dry-run]                 apply (or preview) one schema migration
-                                               (007 also accepts --accept-migrated-state
-                                               to record an already-migrated schema)
+                                               (007/008 accept
+                                               --accept-migrated-state to record
+                                               an already-migrated schema; 008
+                                               also accepts --harness
+                                               Actor/<id>=<name>)
   aglog session start --actor A --project P [flags]
+                                               [--model M] [--provider P]
+                                               [--provider-endpoint E]
+                                               [--provider-kind K]
+                                               [--reasoning-level R]
+                                               [--harness H]
   aglog session end
+  aglog usage add --provider P --model M [--session id] [--activity id]
+                  [--reasoning-level R] [--at RFC3339]
+                  [--provider-endpoint E] [--provider-kind K]
+                  [--telemetry path|-]
+                                               upsert Provider/Model and append
+                                               ONE per-use ModelUsage (never
+                                               modifies Session.model/provider)
   aglog log --kind K --summary S [--detail F|-] [--mentions a,b] [--artifacts p,...]
             [--locator L,...] [--path alias] [--references id,...]
             [--related-to id,...] [--part-of id] [--session id]
@@ -75,6 +90,20 @@ Explicit timestamps (--at RFC3339, UTC-normalized to whole seconds):
   MCP parity: aglog_log, aglog_know and aglog_artifact accept the same
   optional at RFC3339 string with identical validation and write semantics.
 
+Model/provider telemetry (legacy vs derived):
+  session start --model/--provider maintain the legacy Session strings.
+  The derived graph records are Provider/Model/AgentHarness nodes plus
+  per-use ModelUsage records. --provider alone upserts Provider; --model
+  without --provider stays legacy-only because Model requires a provider;
+  both upsert Provider/Model and create one session-level ModelUsage at
+  Session.started_at. --reasoning-level requires both --model and
+  --provider. --harness is valid only for non-human actors, sets/updates
+  Actor.instance_of, and is derived from the last actor-id segment for an
+  agent/automation without one. usage add appends additional per-use
+  ModelUsage records and never modifies the legacy Session strings.
+  Provider endpoints are trimmed, must be absolute http/https with a
+  non-empty host, and reject userinfo/query/fragment.
+
 Env: AGLOG_URL AGLOG_USER AGLOG_KEY AGLOG_ACCOUNT AGLOG_DB
       AGLOG_ADOPT_OWNER (optional, migration 006: adopt tenant-less agents
       to this human at migrate time)
@@ -93,6 +122,8 @@ func main() {
 		err = internal.CmdMigrate(os.Args[2:])
 	case "session":
 		err = internal.CmdSession(os.Args[2:])
+	case "usage":
+		err = internal.CmdUsage(os.Args[2:])
 	case "log":
 		err = internal.CmdLog(os.Args[2:])
 	case "artifact":

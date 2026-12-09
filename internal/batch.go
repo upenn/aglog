@@ -1,7 +1,10 @@
 package internal
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -42,9 +45,21 @@ type writeBatch struct {
 	// references (the co-mention derivation input, resolved once in
 	// addConcepts; nil when the event mentions no project).
 	coProjects []Project
+	// upsert selects full-document upsert flush semantics for the
+	// migration-008 runtime write surfaces (session start, usage add):
+	// existing Provider/Model/Harness/Actor/Repository documents are sent
+	// as merged full documents in the SAME array request as the new
+	// Session/ModelUsage documents. Log/know batches leave this false and
+	// keep the insert-only POST path (and its duplicate-race recovery).
+	upsert bool
 }
 
 func newWriteBatch(c *Client) *writeBatch { return &writeBatch{c: c} }
+
+// newUpsertBatch builds a batch whose flush is one full-document upsert
+// request. See putUpsert for why this is a PUT with create=true rather
+// than POST with overwrite=true.
+func newUpsertBatch(c *Client) *writeBatch { return &writeBatch{c: c, upsert: true} }
 
 // newWriteBatchAt builds the batch for an event with an explicit timestamp.
 // The caller must pass a parseAt-normalized value; empty is equivalent to
@@ -129,6 +144,49 @@ func (b *writeBatch) addActor(name, actorType string) (string, error) {
 	return ensureActor(b.c, b, name, actorType)
 }
 
+// batchedDoc returns the document already collected in this batch, if any.
+// It lets session-start resolve the actor type of a NEW actor (which is
+// still only in the batch) without a read that would not see it.
+func (b *writeBatch) batchedDoc(id string) (map[string]any, bool) {
+	for _, d := range b.docs {
+		if str(d, "@id") == id {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+// actorDoc resolves an actor for session-start harness decisions: the
+// batched document for a newly minted actor, else the stored document.
+func (b *writeBatch) actorDoc(id string) (map[string]any, bool, error) {
+	if d, ok := b.batchedDoc(id); ok {
+		return d, true, nil
+	}
+	return b.c.GetOne(id)
+}
+
+// setActorInstanceOf sets instance_of on an actor. A newly minted actor is
+// already in the batch, so its document is mutated in place (first-add-wins
+// dedupe must not drop the update); an existing actor is read, merged and
+// added as a full document so the upsert flush replaces it atomically with
+// the rest of the event.
+func (b *writeBatch) setActorInstanceOf(actorID, harnessID string) error {
+	if d, ok := b.batchedDoc(actorID); ok {
+		d["instance_of"] = harnessID
+		return nil
+	}
+	doc, found, err := b.c.GetOne(actorID)
+	if err != nil {
+		return err
+	}
+	if !found || typeOf(doc) != "Actor" {
+		return fmt.Errorf("actor %s not found while setting instance_of", actorID)
+	}
+	doc["instance_of"] = harnessID
+	b.add(doc)
+	return nil
+}
+
 // addProject ensures a Project in the batch (EnsureProject's semantics:
 // desc only used at creation).
 func (b *writeBatch) addProject(name, desc string) (string, error) {
@@ -175,10 +233,26 @@ func (b *writeBatch) addRepository(name, remote, path string) (string, error) {
 		return id, nil
 	}
 	if len(repositoryDriftPlan(doc, remote, path)) > 0 {
-		b.pending = append(b.pending, func() error {
-			_, err := applyRepositoryDrift(b.c, doc, id, slug, remote, path)
-			return err
-		})
+		if b.upsert {
+			// Migration-008 upsert batches carry the merged full
+			// Repository document in the SAME request as the rest of
+			// the event, so the one-transaction contract has no
+			// residual commit. Non-empty arguments overwrite; empty
+			// ones preserve the stored values.
+			merged := cloneDocShallow(doc)
+			if remote != "" {
+				merged["remote"] = remote
+			}
+			if path != "" {
+				merged["path"] = path
+			}
+			b.add(merged)
+		} else {
+			b.pending = append(b.pending, func() error {
+				_, err := applyRepositoryDrift(b.c, doc, id, slug, remote, path)
+				return err
+			})
+		}
 	}
 	return id, nil
 }
@@ -226,6 +300,33 @@ func (b *writeBatch) addArtifact(locator, kind, commit, repoID, author string) (
 	return id, nil
 }
 
+// putUpsert performs the migration-008 runtime upsert transaction: one
+// PUT of the complete document array with create=true, which replaces
+// existing ids and creates missing ones (server-minting UuidV7 ids for
+// documents without @id). The whole array is one atomic commit.
+func (c *Client) putUpsert(docs []map[string]any, author, message string) ([]string, error) {
+	params := url.Values{
+		"author":  {author},
+		"message": {message},
+		"create":  {"true"},
+	}
+	data, status, err := c.do("PUT", c.docPath(), params, docs)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, apiErr("upsert documents", status, data)
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return nil, fmt.Errorf("decode upsert ids: %w; body: %s", err, truncate(string(data), 300))
+	}
+	for i, id := range ids {
+		ids[i] = trimBase(id)
+	}
+	return ids, nil
+}
+
 // flush appends primary — the event's own document, referencing the
 // collected ones — and lands the whole batch as ONE commit: a single
 // array POST with the LOGICAL event message (author and message land on
@@ -249,6 +350,27 @@ func (b *writeBatch) flush(primary map[string]any, author, message string) (stri
 		primaryID = str(primary, "@id")
 	}
 	docs := b.docs
+	if b.upsert {
+		// Migration-008 runtime surfaces: merged FULL documents for
+		// existing nodes plus the new session/usage docs in one
+		// request. TerminusDB's POST overwrite=true does NOT replace a
+		// stored document on the :6364 engine — it merges properties,
+		// so a changed name becomes a two-valued property (probed on
+		// v12.1.0-rc5). The document API's true full-document upsert
+		// is PUT with create=true: it replaces the ids that exist,
+		// creates the ids that do not (including server-minted UuidV7
+		// ids for documents without @id), and commits the whole array
+		// atomically. That is the equivalent single transaction the
+		// runtime contract requires.
+		ids, err := b.c.putUpsert(docs, author, message)
+		if err != nil {
+			return "", err
+		}
+		if len(ids) == 0 {
+			return "", errors.New("write batch: server returned no document ids")
+		}
+		return b.landed(ids, primaryID, author, message)
+	}
 	for {
 		ids, err := b.c.Post(docs, author, message, false)
 		if err == nil {
@@ -333,5 +455,8 @@ func (b *writeBatch) landed(ids []string, primaryID, author, message string) (st
 	if primaryID != "" {
 		return primaryID, nil
 	}
+	// Ordering assumption: putUpsert returns the engine's ids in request
+	// order, and flush() appends the primary document last, so the final
+	// id is the primary's.
 	return ids[len(ids)-1], nil
 }
