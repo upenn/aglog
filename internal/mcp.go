@@ -519,6 +519,85 @@ func mcpArtifactTool(_ context.Context, _ *mcp.CallToolRequest, in mcpArtifactIn
 	return nil, out, nil
 }
 
+// --- aglog_usage -----------------------------------------------------------
+
+// mcpUsageIn mirrors the UsageAddInput surface (usage.go) one-for-one:
+// provider/model are required; the rest is optional. Telemetry is the
+// inline twin of the CLI's --telemetry file/stdin flag: raw JSON decoded
+// with UseNumber so sys:JSON numbers keep their exact lexemes.
+type mcpUsageIn struct {
+	Provider         string          `json:"provider" jsonschema:"provider name (required)"`
+	Model            string          `json:"model" jsonschema:"model name (required)"`
+	Session          string          `json:"session,omitempty" jsonschema:"session id (default: the activity's session, else the active .aglog-session.json)"`
+	Activity         string          `json:"activity,omitempty" jsonschema:"activity id (must belong to the resolved session)"`
+	ReasoningLevel   string          `json:"reasoning_level,omitempty" jsonschema:"provider-specific reasoning level (free string; trimmed)"`
+	At               string          `json:"at,omitempty" jsonschema:"optional explicit RFC3339 timestamp, normalized to UTC whole seconds (default: now UTC)"`
+	ProviderEndpoint string          `json:"provider_endpoint,omitempty" jsonschema:"provider endpoint URL (absolute http/https with non-empty host; no userinfo/query/fragment; stored exactly after trimming)"`
+	ProviderKind     string          `json:"provider_kind,omitempty" jsonschema:"provider kind metadata"`
+	Telemetry        json.RawMessage `json:"telemetry,omitempty" jsonschema:"arbitrary JSON value stored as sys:JSON telemetry"`
+}
+
+// mcpUsageTool is the MCP twin of `aglog usage add`: the same AddUsage
+// domain call, so validation, resolution and stored documents agree with
+// the CLI byte for byte. No business logic lives here.
+func mcpUsageTool(_ context.Context, _ *mcp.CallToolRequest, in mcpUsageIn) (*mcp.CallToolResult, UsageAddResult, error) {
+	// Telemetry is arbitrary JSON (sys:JSON): decode the raw input with
+	// UseNumber — map[string]any would reject non-objects and float64
+	// would round integers > 2^53. An explicit JSON null stays present
+	// (HasTelemetry), exactly as the CLI's --telemetry with a null file.
+	var telemetry any
+	if in.Telemetry != nil {
+		if err := readJSON(in.Telemetry, &telemetry); err != nil {
+			return nil, UsageAddResult{}, fmt.Errorf("invalid telemetry JSON: %w", err)
+		}
+	}
+	res, err := AddUsage(NewClient(LoadConfig()), UsageAddInput{
+		Provider:         in.Provider,
+		Model:            in.Model,
+		Session:          in.Session,
+		Activity:         in.Activity,
+		ReasoningLevel:   in.ReasoningLevel,
+		At:               in.At,
+		ProviderEndpoint: in.ProviderEndpoint,
+		ProviderKind:     in.ProviderKind,
+		Telemetry:        telemetry,
+		HasTelemetry:     in.Telemetry != nil,
+	})
+	if err != nil {
+		return nil, UsageAddResult{}, err
+	}
+	// The structured output is the DOMAIN result (usage/model/provider/
+	// session/activity) so CLI and MCP results stay comparable.
+	return nil, res, nil
+}
+
+// --- aglog_actor_remint ----------------------------------------------------
+
+// mcpRemintIn mirrors the domain RemintInput JSON tags exactly
+// (remint.go): from/to/dry_run. dry_run is optional and defaults false.
+type mcpRemintIn struct {
+	From   string `json:"from" jsonschema:"legacy source actor id Actor/<slug> (required)"`
+	To     string `json:"to" jsonschema:"owner-qualified target actor id Actor/<owner-slug>/<agent-slug> (required)"`
+	DryRun bool   `json:"dry_run,omitempty" jsonschema:"validate and report the rewrite plan without writing graph or state"`
+}
+
+// mcpActorRemintTool is the MCP twin of `aglog actor remint`: the same
+// RemintActor domain call, so validation, rewrite and state repair agree
+// with the CLI. The structured output is the DOMAIN RemintResult verbatim
+// — the CLI-only state_file_would_change spelling stays CLI-only so CLI
+// and MCP results remain comparable.
+func mcpActorRemintTool(_ context.Context, _ *mcp.CallToolRequest, in mcpRemintIn) (*mcp.CallToolResult, RemintResult, error) {
+	res, err := RemintActor(NewClient(LoadConfig()), RemintInput{
+		From:   in.From,
+		To:     in.To,
+		DryRun: in.DryRun,
+	})
+	if err != nil {
+		return nil, RemintResult{}, err
+	}
+	return nil, res, nil
+}
+
 // --- aglog_link -------------------------------------------------------------
 
 type mcpLinkIn struct {
@@ -560,27 +639,32 @@ func mcpLinkTool(_ context.Context, _ *mcp.CallToolRequest, in mcpLinkIn) (*mcp.
 // --- aglog_session ---------------------------------------------------------
 
 type mcpSessionIn struct {
-	Action        mcpSessionAction `json:"action" jsonschema:"start|end"`
-	Project       string           `json:"project,omitempty" jsonschema:"project name (required for start)"`
-	Actor         string           `json:"actor,omitempty" jsonschema:"actor name (required for start)"`
-	ActorType     mcpActorType     `json:"actor_type,omitempty" jsonschema:"agent|human|automation — the actor's type (default agent)"`
-	Summary       string           `json:"summary,omitempty" jsonschema:"what this session will do"`
-	Model         string           `json:"model,omitempty" jsonschema:"model name running this session (telemetry)"`
-	Provider      string           `json:"provider,omitempty" jsonschema:"provider serving the model (telemetry)"`
-	ParentSession string           `json:"parent_session,omitempty" jsonschema:"id of the session that delegated this one (bare or Session/-prefixed)"`
-	Repo          string           `json:"repo,omitempty" jsonschema:"repository slug — ensures a Repository node and links Session.repository"`
-	RepoRemote    string           `json:"repo_remote,omitempty" jsonschema:"repository clone URL (sets/updates Repository.remote)"`
-	RepoPath      string           `json:"repo_path,omitempty" jsonschema:"repository local path (sets/updates Repository.path)"`
+	Action           mcpSessionAction `json:"action" jsonschema:"start|end"`
+	Project          string           `json:"project,omitempty" jsonschema:"project name (required for start)"`
+	Actor            string           `json:"actor,omitempty" jsonschema:"actor name (required for start)"`
+	ActorType        mcpActorType     `json:"actor_type,omitempty" jsonschema:"agent|human|automation — the actor's type (default agent)"`
+	Summary          string           `json:"summary,omitempty" jsonschema:"what this session will do"`
+	Model            string           `json:"model,omitempty" jsonschema:"model name running this session (legacy Session string + Model upsert when provider is also given)"`
+	Provider         string           `json:"provider,omitempty" jsonschema:"provider serving the model (legacy Session string + Provider upsert)"`
+	Harness          string           `json:"harness,omitempty" jsonschema:"AgentHarness name for a non-human actor (sets/updates Actor.instance_of; derived from the actor slug when omitted for an agent/automation without one)"`
+	ReasoningLevel   string           `json:"reasoning_level,omitempty" jsonschema:"provider-specific reasoning level for the session-level ModelUsage (requires model and provider)"`
+	ProviderEndpoint string           `json:"provider_endpoint,omitempty" jsonschema:"provider endpoint URL (absolute http/https with non-empty host; no userinfo/query/fragment; requires provider)"`
+	ProviderKind     string           `json:"provider_kind,omitempty" jsonschema:"provider kind metadata (requires provider)"`
+	ParentSession    string           `json:"parent_session,omitempty" jsonschema:"id of the session that delegated this one (bare or Session/-prefixed)"`
+	Repo             string           `json:"repo,omitempty" jsonschema:"repository slug — ensures a Repository node and links Session.repository"`
+	RepoRemote       string           `json:"repo_remote,omitempty" jsonschema:"repository clone URL (sets/updates Repository.remote)"`
+	RepoPath         string           `json:"repo_path,omitempty" jsonschema:"repository local path (sets/updates Repository.path)"`
 }
 
 type mcpSessionOut struct {
 	ID string `json:"id"`
 }
 
-// mcpSessionTool starts or ends a session — sessionStart/sessionEnd
-// (session.go) without the flag plumbing, with the SAME state-file binding
-// as the CLI: a harness spawns `aglog mcp` in its cwd, and `.aglog-
-// session.json` there scopes the session for every subsequent tool call.
+// mcpSessionTool starts or ends a session — the SessionStart/sessionEnd
+// domain calls (session.go) without the flag plumbing, with the SAME
+// state-file binding as the CLI: a harness spawns `aglog mcp` in its cwd,
+// and `.aglog-session.json` there scopes the session for every subsequent
+// tool call.
 func mcpSessionTool(_ context.Context, _ *mcp.CallToolRequest, in mcpSessionIn) (*mcp.CallToolResult, mcpSessionOut, error) {
 	switch in.Action {
 	case "start":
@@ -592,85 +676,35 @@ func mcpSessionTool(_ context.Context, _ *mcp.CallToolRequest, in mcpSessionIn) 
 	}
 }
 
+// mcpSessionStart routes through SessionStart (session.go) — the same
+// domain call the CLI uses — so validation, the migration-008 dual write
+// (Provider/Model/AgentHarness upserts, Actor.instance_of, the
+// session-level ModelUsage) and the stored documents agree byte for
+// byte. The state-file binding is identical to the CLI's.
 func mcpSessionStart(in mcpSessionIn) (*mcp.CallToolResult, mcpSessionOut, error) {
-	if in.Actor == "" || in.Project == "" {
-		return nil, mcpSessionOut{}, errors.New("session start requires actor and project")
-	}
-	// actor_type: CLI whitelist + default agent (session.go, Task 18g).
-	actorType := string(in.ActorType)
-	if actorType == "" {
-		actorType = "agent"
-	}
-	if !actorTypeAllowed(actorType) {
-		return nil, mcpSessionOut{}, fmt.Errorf("unknown actor_type %q (allowed: %s)", actorType, allowedActorTypes())
-	}
-	c := NewClient(LoadConfig())
-	// ONE commit per logical event (Task 18h) — the CLI's batched write
-	// path, mirrored here.
-	b := newWriteBatch(c)
-	actorID, err := b.addActor(in.Actor, actorType)
+	res, err := SessionStart(NewClient(LoadConfig()), SessionStartInput{
+		Actor:            in.Actor,
+		ActorType:        string(in.ActorType),
+		Project:          in.Project,
+		Summary:          in.Summary,
+		Repo:             in.Repo,
+		RepoRemote:       in.RepoRemote,
+		RepoPath:         in.RepoPath,
+		Model:            in.Model,
+		Provider:         in.Provider,
+		ProviderEndpoint: in.ProviderEndpoint,
+		ProviderKind:     in.ProviderKind,
+		ReasoningLevel:   in.ReasoningLevel,
+		Harness:          in.Harness,
+		ParentSession:    in.ParentSession,
+	})
 	if err != nil {
 		return nil, mcpSessionOut{}, err
 	}
-	projectID, err := b.addProject(in.Project, "")
-	if err != nil {
+	if err := WriteState(State{SessionID: res.SessionID, Actor: in.Actor, Project: in.Project, ProjectID: res.ProjectID}); err != nil {
 		return nil, mcpSessionOut{}, err
 	}
-	var repoID string
-	if in.Repo != "" {
-		if repoID, err = b.addRepository(in.Repo, in.RepoRemote, in.RepoPath); err != nil {
-			return nil, mcpSessionOut{}, err
-		}
-	}
-	// Delegation topology (session.go): bare or Session/-prefixed id of an
-	// EXISTING session — existence-checked so a typo can never mint a
-	// dangling edge.
-	var parentID string
-	if in.ParentSession != "" {
-		pid := in.ParentSession
-		if !strings.HasPrefix(pid, "Session/") {
-			pid = "Session/" + pid
-		}
-		pdoc, found, err := c.GetOne(pid)
-		if err != nil {
-			return nil, mcpSessionOut{}, err
-		}
-		if !found || typeOf(pdoc) != "Session" {
-			return nil, mcpSessionOut{}, errSessionNotFound(pid)
-		}
-		parentID = pid
-	}
-
-	doc := map[string]any{
-		"@type":      "Session",
-		"actor":      actorID,
-		"project":    projectID,
-		"started_at": nowUTC(),
-		"cwd":        mustGetwd(),
-	}
-	if in.Summary != "" {
-		doc["summary"] = in.Summary
-	}
-	if repoID != "" {
-		doc["repository"] = repoID
-	}
-	if in.Model != "" {
-		doc["model"] = in.Model
-	}
-	if in.Provider != "" {
-		doc["provider"] = in.Provider
-	}
-	if parentID != "" {
-		doc["parent"] = parentID
-	}
-	id, err := b.flush(doc, in.Actor, "session start: "+in.Project)
-	if err != nil {
-		return nil, mcpSessionOut{}, err
-	}
-	if err := WriteState(State{SessionID: id, Actor: in.Actor, Project: in.Project, ProjectID: projectID}); err != nil {
-		return nil, mcpSessionOut{}, err
-	}
-	return nil, mcpSessionOut{ID: id}, nil
+	return nil, mcpSessionOut{ID: res.SessionID}, nil
 }
 
 func mcpSessionEnd() (*mcp.CallToolResult, mcpSessionOut, error) {
@@ -741,19 +775,30 @@ var (
 	mcpLinkInSchema = mcpInputSchema[mcpLinkIn](map[reflect.Type]*jsonschema.Schema{
 		reflect.TypeFor[mcpPredicate](): mcpEnumSchema(predicateList()),
 	})
+	// Telemetry is raw JSON like aglog_artifact.properties: override the
+	// byte-slice inference so the nested value may be ANY JSON (object,
+	// array, scalar, null) while the tool schema stays
+	// additionalProperties:false.
+	mcpUsageInSchema = mcpInputSchema[mcpUsageIn](map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[json.RawMessage](): {},
+	})
+	mcpRemintInSchema  = mcpInputSchema[mcpRemintIn](nil)
 	mcpSessionInSchema = mcpInputSchema[mcpSessionIn](map[reflect.Type]*jsonschema.Schema{
 		reflect.TypeFor[mcpSessionAction](): mcpEnumSchema([]string{"start", "end"}),
 		reflect.TypeFor[mcpActorType]():     mcpEnumSchema(actorTypes),
 	})
 )
 
-// NewMCPServer builds the aglog MCP server: six typed tools over the
+// NewMCPServer builds the aglog MCP server: eight typed tools over the
 // domain core. JSON schemas are generated from the input structs (the
 // SDK's AddTool inference); the vocabularies surface as real enums.
 // Migration-007 semantics are first-class: aglog_artifact upserts the
 // generic external-object envelope, aglog_log/aglog_know carry
 // references, and aglog_link curates references/part_of so project
-// visibility stays link-derived.
+// visibility stays link-derived. Migration-008 parity: aglog_usage
+// records per-use model telemetry and aglog_actor_remint is the explicit
+// legacy-actor re-mint, both through the same domain functions the CLI
+// uses.
 func NewMCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "aglog", Version: aglogVersion}, nil)
 	mcp.AddTool(s, &mcp.Tool{
@@ -777,12 +822,22 @@ func NewMCPServer() *mcp.Server {
 	}, mcpArtifactTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_link",
-		Description: "Create one edge between existing documents, mirroring the CLI's `aglog link` (subject, predicate, object; same whitelist, existence checks and atomic WOQL mutation). predicate must be one of the CLI's curatable rels: " + allowedPredicates() + ". references (Set) creates Activity/Knowledge/Artifact → Artifact edges; part_of (single) creates Activity→Activity or Artifact→Artifact containment — the migration-007 edges agents use for Artifact.references, Artifact.part_of and Knowledge.references. The graph renders 17 link.rel values (the 16 curatable rels above plus structural operated_by); references is the 17th graph rel, while operated_by (the 16th) is structural tenancy and deliberately not curatable. Project visibility is link-derived: linking an in-scope Activity/Knowledge to an Artifact brings it plus its references/part_of closure into that project's graph.",
+		Description: "Create one edge between existing documents, mirroring the CLI's `aglog link` (subject, predicate, object; same whitelist, existence checks and atomic WOQL mutation). predicate must be one of the CLI's curatable rels: " + allowedPredicates() + ". references (Set) creates Activity/Knowledge/Artifact → Artifact edges; part_of (single) creates Activity→Activity or Artifact→Artifact containment — the migration-007 edges agents use for Artifact.references, Artifact.part_of and Knowledge.references. The graph renders 17 link.rel values (the 16 curatable rels above plus structural operated_by); references is the 17th graph rel, while operated_by (the 16th) is structural tenancy and deliberately not curatable. A ModelUsage subject is refused with the exact error 'ModelUsage is not a valid link subject' (migration 008: a usage record is structural telemetry — its session/model links are never rewirable, and the stored ModelUsage.session is left unchanged). Project visibility is link-derived: linking an in-scope Activity/Knowledge to an Artifact brings it plus its references/part_of closure into that project's graph.",
 		InputSchema: mcpLinkInSchema,
 	}, mcpLinkTool)
 	mcp.AddTool(s, &mcp.Tool{
+		Name:        "aglog_usage",
+		Description: "Record one runtime model usage (migration 008), the MCP twin of `aglog usage add`. Upserts the shared Provider and Model nodes (identity: provider slug, and the provider+model slug pair — the same model name under two providers is two Models) and appends exactly ONE per-use ModelUsage in the same transaction: every call is a new use with a distinct runtime id, never an upsert on model+session+reasoning — even identical provider/model/session/reasoning/at values produce distinct usages. Upserts are slug-identity, last-write-wins on non-empty display names and endpoint/kind metadata (single operator today; deterministic for a future multi-client case). This tool never modifies the legacy Session.model/Session.provider strings — those are maintained only by session start; a session's authoritative model set is its ModelUsage records, not the legacy strings. session resolution: explicit session, else the activity's session, else the active .aglog-session.json; an activity must belong to the resolved session. at is an optional strict RFC3339 timestamp normalized to UTC whole seconds (default now UTC); invalid values are rejected before any write. provider_endpoint is trimmed and must be an absolute http/https URL with a non-empty host (userinfo/query/fragment rejected; stored exactly after trimming). reasoning_level is a provider-specific free string, not an enum. telemetry is an arbitrary JSON value (object, array, scalar or null) stored as sys:JSON with exact number fidelity — reserved for token/cost data, not projected into the graph. Provider/Model are shared nodes: link-scoped in project graphs (visible only when an in-scope usage reaches them), globally discoverable in All-Projects.",
+		InputSchema: mcpUsageInSchema,
+	}, mcpUsageTool)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "aglog_actor_remint",
+		Description: "Explicitly re-mint a legacy unqualified agent actor to its owner-qualified id (migration 008), the MCP twin of `aglog actor remint`. from must be exactly Actor/<slug>; to must be Actor/<owner-slug>/<agent-slug> with the SAME agent slug; the owner must already exist as a human actor (tenancy is never implicitly minted). One atomic transaction preserves the actor's type/name/description/identities/instance_of, re-keys identity entries to the target (old entry documents deleted), rewrites Session.actor, Activity.actors and Actor.operated_by (owned agents re-home to the human owner, never to the non-human target), deletes the old id and repairs .aglog-session.json. A target that already exists while the source exists is a collision and is refused — never merged or overwritten; re-running the same from/to after the source is gone is the idempotent no-op that also repairs bare and handle-valued state entries. dry_run validates and reports the same plan with zero writes. External references and old commit-pinned reads keep the old id and require operator updates.",
+		InputSchema: mcpRemintInSchema,
+	}, mcpActorRemintTool)
+	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_session",
-		Description: "Start or end a work session in this directory. start names the primary actor (actor, actor_type: agent|human|automation, default agent) and binds the session to .aglog-session.json exactly as the CLI; end stamps ended_at and refuses further log/know until a new start. Sessions bind actor/project only — migration-007 Artifacts are not session-scoped; their project visibility is link-derived through Activity/Knowledge references/produced and aglog_link.",
+		Description: "Start or end a work session in this directory. start names the primary actor (actor, actor_type: agent|human|automation, default agent) and binds the session to .aglog-session.json exactly as the CLI; end stamps ended_at and refuses further log/know until a new start. start also carries the migration-008 telemetry: model and provider maintain the LEGACY Session.model/Session.provider strings; provider with model upserts the shared Provider/Model nodes and (with reasoning_level) creates exactly one session-level ModelUsage at started_at — reasoning_level requires both model and provider, and provider_endpoint/provider_kind are provider metadata. harness names the AgentHarness for a non-human actor (sets/updates Actor.instance_of; derived from the actor slug when omitted for an agent/automation without one). Record additional per-use model telemetry with aglog_usage — it never touches the legacy strings. Sessions bind actor/project only — migration-007 Artifacts are not session-scoped; their project visibility is link-derived through Activity/Knowledge references/produced and aglog_link.",
 		InputSchema: mcpSessionInSchema,
 	}, mcpSessionTool)
 	return s

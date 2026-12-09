@@ -86,7 +86,9 @@ func usageAdd(args []string) error {
 	}
 	// The CLI contract is JSON containing the new usage id and the
 	// resolved identities. Keep both "usage" and "usage_id" spellings so
-	// shell/MCP consumers can use the explicit id key.
+	// shell consumers can use the explicit id key; MCP returns the bare
+	// domain UsageAddResult (its "usage" key) so CLI/MCP results stay
+	// comparable.
 	out := map[string]any{
 		"usage":    res.UsageID,
 		"usage_id": res.UsageID,

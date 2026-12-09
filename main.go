@@ -79,7 +79,8 @@ Usage:
   aglog mcp                                      MCP stdio server (tools:
                                                  aglog_query, aglog_log,
                                                  aglog_know, aglog_artifact,
-                                                 aglog_link, aglog_session)
+                                                 aglog_link, aglog_session,
+                                                 aglog_usage, aglog_actor_remint)
 
 Explicit timestamps (--at RFC3339, UTC-normalized to whole seconds):
   log stamps the Activity and any artifacts it creates; know stamps the

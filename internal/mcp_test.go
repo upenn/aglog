@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -197,7 +198,7 @@ func TestMCPToolsListed(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	want := []string{"aglog_artifact", "aglog_know", "aglog_link", "aglog_log", "aglog_query", "aglog_session"}
+	want := []string{"aglog_actor_remint", "aglog_artifact", "aglog_know", "aglog_link", "aglog_log", "aglog_query", "aglog_session", "aglog_usage"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
@@ -650,8 +651,10 @@ func TestMCPSessionEndWithoutState(t *testing.T) {
 func TestMCPSessionStartRequiresActorAndProject(t *testing.T) {
 	setupCmdDB(t)
 	cs := newMCPSession(t)
-	mcpExpectError(t, cs, "aglog_session", map[string]any{"action": "start", "actor": "hermes"}, "actor and project")
-	mcpExpectError(t, cs, "aglog_session", map[string]any{"action": "start", "project": "No Actor"}, "actor and project")
+	// The MCP tool surfaces the shared SessionStart domain message — the
+	// same wording as the CLI (migration-008 parity), not a local variant.
+	mcpExpectError(t, cs, "aglog_session", map[string]any{"action": "start", "actor": "hermes"}, "session start requires --actor and --project")
+	mcpExpectError(t, cs, "aglog_session", map[string]any{"action": "start", "project": "No Actor"}, "session start requires --actor and --project")
 	mcpExpectError(t, cs, "aglog_session", map[string]any{"action": "rewind"}, "rewind does not equal any of")
 }
 
@@ -725,8 +728,8 @@ func TestMCPStdioSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 6 {
-		t.Fatalf("stdio tool list = %d tools, want 6", len(listRes.Tools))
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("stdio tool list = %d tools, want 8", len(listRes.Tools))
 	}
 
 	res := mcpCall(t, cs, "aglog_session", map[string]any{
@@ -1463,4 +1466,714 @@ func mustList(t *testing.T, c *Client, typ string) []map[string]any {
 		t.Fatal(err)
 	}
 	return docs
+}
+
+// --- migration-008 MCP parity ---------------------------------------------
+
+// mcpUsageCount is the no-partial-write counter for the 008 node classes.
+func mcpUsageCount(t *testing.T, c *Client, typ string) int {
+	t.Helper()
+	docs, err := c.List(typ)
+	if err != nil {
+		t.Fatalf("List(%s): %v", typ, err)
+	}
+	return len(docs)
+}
+
+// TestMCPUsageSchema is the schema-dump gate for aglog_usage (M008-AC-7):
+// every domain param is declared, provider/model are required, the schema
+// stays additionalProperties:false, reasoning_level is a plain string
+// (NOT an enum) and telemetry accepts any JSON value.
+func TestMCPUsageSchema(t *testing.T) {
+	cs := newMCPSession(t)
+	schema, desc := mcpToolSchema(t, cs, "aglog_usage")
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("aglog_usage top-level schema must keep additionalProperties:false, got %v", schema["additionalProperties"])
+	}
+	props := mcpSchemaProps(t, schema)
+	for _, p := range []string{"provider", "model", "session", "activity",
+		"reasoning_level", "at", "provider_endpoint", "provider_kind", "telemetry"} {
+		if _, ok := props[p]; !ok {
+			t.Errorf("aglog_usage schema missing %q: %v", p, props)
+		}
+	}
+	required := mcpSchemaRequired(t, schema)
+	sort.Strings(required)
+	if strings.Join(required, ",") != "model,provider" {
+		t.Errorf("aglog_usage required = %v, want [model provider]", required)
+	}
+	// reasoning_level is a provider-specific free string: plain "string",
+	// never a JSON-Schema enum.
+	rl, ok := props["reasoning_level"].(map[string]any)
+	if !ok {
+		t.Fatalf("reasoning_level schema = %T %v", props["reasoning_level"], props["reasoning_level"])
+	}
+	if _, hasEnum := rl["enum"]; hasEnum {
+		t.Errorf("reasoning_level must NOT be an enum: %v", rl)
+	}
+	if typ, hasType := rl["type"]; !hasType || typ != "string" {
+		t.Errorf("reasoning_level must be a plain string, got type %v", typ)
+	}
+	// telemetry mirrors aglog_artifact.properties: arbitrary JSON.
+	tel, ok := props["telemetry"].(map[string]any)
+	if !ok {
+		t.Fatalf("telemetry schema = %T %v", props["telemetry"], props["telemetry"])
+	}
+	if typ, hasType := tel["type"]; hasType {
+		t.Errorf("telemetry must accept any JSON value, schema restricts type to %v", typ)
+	}
+	if ap, hasAP := tel["additionalProperties"]; hasAP {
+		t.Errorf("telemetry must not carry an object-only additionalProperties schema: %v", ap)
+	}
+	// The description must explain the 008 contract (spec §3.2 MCP parity).
+	for _, want := range []string{"per-use", "Session.model", "session", "RFC3339"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("aglog_usage description must mention %q: %q", want, desc)
+		}
+	}
+}
+
+// TestMCPUsageRoundTrip is the live in-memory gate for the happy path:
+// one call upserts Provider/Model and appends exactly one ModelUsage in
+// one transaction, never touching the legacy Session strings; an
+// identical second call is a second use with a distinct runtime id.
+func TestMCPUsageRoundTrip(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	st := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage",
+		"--model", "LegacyM", "--provider", "LegacyP")
+	before := len(commitLog(t, c))
+	cs := newMCPSession(t)
+
+	args := map[string]any{
+		"provider":          "NewP",
+		"model":             "NewM",
+		"session":           st.SessionID,
+		"reasoning_level":   " x ",
+		"at":                "2026-12-01T10:00:00+02:00",
+		"provider_endpoint": "  https://api.newp.example.com/v1  ",
+		"provider_kind":     "cloud",
+		"telemetry":         map[string]any{"big": json.Number(bigJSON), "nested": []any{json.Number("9007199254740995"), nil}},
+	}
+	res := mcpCall(t, cs, "aglog_usage", args)
+	structured := mcpStructuredMap(t, res)
+	if structured["usage"] == "" || structured["model"] != "Model/newp/newm" ||
+		structured["provider"] != "Provider/newp" || structured["session"] != st.SessionID {
+		t.Fatalf("usage resolution output wrong: %v", structured)
+	}
+	usageID, _ := structured["usage"].(string)
+	if !strings.HasPrefix(usageID, "ModelUsage/") {
+		t.Fatalf("usage id must be server-minted under ModelUsage/, got %q", usageID)
+	}
+	if got := len(commitLog(t, c)) - before; got != 1 {
+		t.Fatalf("aglog_usage must be one transaction, got %d commits", got)
+	}
+
+	doc := task3SessionDoc(t, c, usageID)
+	if str(doc, "model") != "Model/newp/newm" || str(doc, "session") != st.SessionID {
+		t.Fatalf("usage links wrong: %v", doc)
+	}
+	if str(doc, "at") != "2026-12-01T08:00:00Z" {
+		t.Fatalf("at must normalize to UTC whole seconds, got %q", str(doc, "at"))
+	}
+	if str(doc, "reasoning_level") != "x" {
+		t.Fatalf("reasoning_level must be trimmed, got %q", str(doc, "reasoning_level"))
+	}
+	if _, ok := doc["activity"]; ok {
+		t.Fatalf("usage without activity must omit activity: %v", doc)
+	}
+	tel, ok := doc["telemetry"].(map[string]any)
+	if !ok || tel["big"] != json.Number(bigJSON) {
+		t.Fatalf("telemetry numeric fidelity lost: %T %v", doc["telemetry"], doc["telemetry"])
+	}
+	if nested := tel["nested"].([]any); nested[0] != json.Number("9007199254740995") || nested[1] != nil {
+		t.Fatalf("nested telemetry fidelity lost: %v", tel["nested"])
+	}
+	pdoc := task3SessionDoc(t, c, "Provider/newp")
+	if str(pdoc, "name") != "NewP" || str(pdoc, "endpoint") != "https://api.newp.example.com/v1" ||
+		str(pdoc, "kind") != "cloud" {
+		t.Fatalf("provider upsert wrong: %v", pdoc)
+	}
+	if _, ok := task3SessionDoc(t, c, "Model/newp/newm")["provider"]; !ok {
+		t.Fatal("Model/newp/newm must carry its provider edge")
+	}
+	afterSession := task3SessionDoc(t, c, st.SessionID)
+	if str(afterSession, "model") != "LegacyM" || str(afterSession, "provider") != "LegacyP" {
+		t.Fatalf("aglog_usage must not modify legacy Session strings: %v", afterSession)
+	}
+
+	// Identical call = a second use with a distinct id, never an upsert.
+	// (The baseline is 1: session start with model+provider created the
+	// session-level ModelUsage; the legacy strings above prove that.)
+	before = len(commitLog(t, c))
+	baselineUsages := mcpUsageCount(t, c, "ModelUsage")
+	res2 := mcpCall(t, cs, "aglog_usage", args)
+	structured2 := mcpStructuredMap(t, res2)
+	if structured2["usage"] == usageID {
+		t.Fatalf("identical usage calls must get distinct runtime ids: %v", structured2["usage"])
+	}
+	if usages := mcpUsageCount(t, c, "ModelUsage"); usages != baselineUsages+1 {
+		t.Fatalf("identical calls must create one new usage each, got %d -> %d", baselineUsages, usages)
+	}
+	if got := len(commitLog(t, c)) - before; got != 1 {
+		t.Fatalf("second usage call must be one transaction, got %d commits", got)
+	}
+}
+
+// TestMCPUsageExplicitNullTelemetry pins the present-null contract through
+// the MCP inline value: telemetry:"null" stays a present sys:JSON null.
+func TestMCPUsageExplicitNullTelemetry(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	st := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage Null")
+	cs := newMCPSession(t)
+	res := mcpCall(t, cs, "aglog_usage", map[string]any{
+		"provider": "P", "model": "M", "session": st.SessionID, "telemetry": nil,
+	})
+	structured := mcpStructuredMap(t, res)
+	doc := task3SessionDoc(t, c, structured["usage"].(string))
+	v, present := doc["telemetry"]
+	if !present || v != nil {
+		t.Fatalf("present null telemetry must stay present as null, got present=%v value=%#v", present, v)
+	}
+}
+
+// TestMCPUsageActivityResolution pins the session-resolution contract:
+// an activity alone resolves its own session; an activity that belongs to
+// another session is rejected before any write.
+func TestMCPUsageActivityResolution(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	s1 := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage Act 1")
+	if err := CmdLog([]string{"--kind", "implement", "--summary", "usage target"}); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _ := ReadState()
+	activityID := state.LastActivityID
+	cs := newMCPSession(t)
+
+	// Activity alone resolves its own session.
+	res := mcpCall(t, cs, "aglog_usage", map[string]any{
+		"provider": "P", "model": "M", "activity": activityID,
+	})
+	structured := mcpStructuredMap(t, res)
+	if structured["session"] != s1.SessionID || structured["activity"] != activityID {
+		t.Fatalf("activity must resolve its own session: %v", structured)
+	}
+	doc := task3SessionDoc(t, c, structured["usage"].(string))
+	if str(doc, "activity") != activityID {
+		t.Fatalf("activity-linked usage must store the activity: %v", doc)
+	}
+
+	// A second active session does not override the activity's session.
+	s2 := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage Act 2")
+	beforeCommits := len(commitLog(t, c))
+	beforeProviders := mcpUsageCount(t, c, "Provider")
+	beforeUsages := mcpUsageCount(t, c, "ModelUsage")
+	mcpExpectError(t, cs, "aglog_usage", map[string]any{
+		"provider": "P2", "model": "M2", "session": s2.SessionID, "activity": activityID,
+	}, "belongs to session")
+	if len(commitLog(t, c)) != beforeCommits ||
+		mcpUsageCount(t, c, "Provider") != beforeProviders ||
+		mcpUsageCount(t, c, "ModelUsage") != beforeUsages {
+		t.Fatal("cross-session activity must leave zero writes")
+	}
+}
+
+// TestMCPUsageValidationZeroWrites pins the refusal set (M008-AC-7) with
+// no-partial-write assertions: required inputs, strict at, malformed
+// provider endpoints and cross-field metadata rules are all rejected
+// before any Provider/Model/ModelUsage write.
+func TestMCPUsageValidationZeroWrites(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage Errors")
+	cs := newMCPSession(t)
+
+	baselineCommits := len(commitLog(t, c))
+	assertNoWrites := func(label string, res *mcp.CallToolResult) {
+		t.Helper()
+		if !res.IsError {
+			t.Fatalf("%s: expected tool error, got success: %+v", label, res.StructuredContent)
+		}
+		if len(commitLog(t, c)) != baselineCommits ||
+			mcpUsageCount(t, c, "Provider") != 0 ||
+			mcpUsageCount(t, c, "Model") != 0 ||
+			mcpUsageCount(t, c, "ModelUsage") != 0 {
+			t.Fatalf("%s: invalid input left partial writes", label)
+		}
+	}
+
+	// Schema-required inputs: provider and model must be present.
+	for _, args := range []map[string]any{
+		{"model": "M"},
+		{"provider": "P"},
+	} {
+		assertNoWrites("missing required input", mcpCall(t, cs, "aglog_usage", args))
+	}
+	// Empty strings pass the schema but fail the domain blank check.
+	assertNoWrites("empty provider", mcpCall(t, cs, "aglog_usage", map[string]any{"provider": "", "model": "M"}))
+	assertNoWrites("empty model", mcpCall(t, cs, "aglog_usage", map[string]any{"provider": "P", "model": "  "}))
+
+	// Strict RFC3339 at (the CLI's parseAt rules, shared by MCP).
+	for _, at := range []string{
+		"not-a-time", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00+24:00",
+		"2026-01-01 00:00:00Z", "2026-01-01T00:00:00", "2026-02-30T00:00:00Z",
+	} {
+		assertNoWrites("at "+at, mcpCall(t, cs, "aglog_usage", map[string]any{
+			"provider": "P", "model": "M", "at": at,
+		}))
+	}
+	// Malformed provider endpoints (spec §3.2): non-http(s), empty host,
+	// userinfo, query and fragment are all rejected before any write.
+	for _, ep := range []string{
+		"ftp://example.com", "https://", "https:///path",
+		"http://user@example.com", "https://example.com?x=1", "https://example.com#frag",
+	} {
+		assertNoWrites("endpoint "+ep, mcpCall(t, cs, "aglog_usage", map[string]any{
+			"provider": "P", "model": "M", "provider_endpoint": ep,
+		}))
+	}
+	// Valid endpoint forms (path and port) are accepted and stored exactly
+	// after trimming.
+	res := mcpCall(t, cs, "aglog_usage", map[string]any{
+		"provider": "Ep", "model": "M", "provider_endpoint": "  https://api.ep.example.com:8443/v1  ",
+	})
+	structured := mcpStructuredMap(t, res)
+	if _, found := task3SessionDoc(t, c, structured["provider"].(string))["endpoint"]; !found {
+		t.Fatal("valid endpoint with port and path must be stored")
+	}
+	pdoc := task3SessionDoc(t, c, "Provider/ep")
+	if str(pdoc, "endpoint") != "https://api.ep.example.com:8443/v1" {
+		t.Fatalf("endpoint must be stored exactly after trimming, got %q", str(pdoc, "endpoint"))
+	}
+}
+
+// TestMCPUsageCLIMCPStoredDocumentEquality pins the M008-AC-7 clause that
+// CLI and MCP writes produce identical stored documents: the same usage
+// written through `aglog usage add` and aglog_usage differs only in the
+// server-minted id and now-defaulted at.
+func TestMCPUsageCLIMCPStoredDocumentEquality(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	st := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Usage Equal")
+	cs := newMCPSession(t)
+
+	cli := task3UsageAdd(t, "--provider", "EqP", "--model", "EqM", "--session", st.SessionID,
+		"--reasoning-level", "high", "--at", "2026-12-01T00:00:00Z")
+	res := mcpCall(t, cs, "aglog_usage", map[string]any{
+		"provider": "EqP", "model": "EqM", "session": st.SessionID,
+		"reasoning_level": "high", "at": "2026-12-01T00:00:00Z",
+	})
+	structured := mcpStructuredMap(t, res)
+	if structured["usage"] == cli["usage"] {
+		t.Fatalf("CLI and MCP usages must be distinct per-use ids: %v", structured["usage"])
+	}
+
+	cliDoc := task3SessionDoc(t, c, cli["usage"].(string))
+	mcpDoc := task3SessionDoc(t, c, structured["usage"].(string))
+	delete(cliDoc, "@id")
+	delete(mcpDoc, "@id")
+	if !reflect.DeepEqual(cliDoc, mcpDoc) {
+		t.Fatalf("CLI and MCP must store identical usage documents:\ncli %v\nmcp %v", cliDoc, mcpDoc)
+	}
+}
+
+// TestMCPActorRemintSchema is the schema-dump gate for aglog_actor_remint
+// (M008-AC-7): from/to/dry_run are declared, from/to are required, the
+// schema stays additionalProperties:false, and the description explains
+// the collision, idempotency and external-pin behavior.
+func TestMCPActorRemintSchema(t *testing.T) {
+	cs := newMCPSession(t)
+	schema, desc := mcpToolSchema(t, cs, "aglog_actor_remint")
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("aglog_actor_remint top-level schema must keep additionalProperties:false, got %v", schema["additionalProperties"])
+	}
+	props := mcpSchemaProps(t, schema)
+	for _, p := range []string{"from", "to", "dry_run"} {
+		if _, ok := props[p]; !ok {
+			t.Errorf("aglog_actor_remint schema missing %q: %v", p, props)
+		}
+	}
+	required := mcpSchemaRequired(t, schema)
+	sort.Strings(required)
+	if strings.Join(required, ",") != "from,to" {
+		t.Errorf("aglog_actor_remint required = %v, want [from to]", required)
+	}
+	for _, want := range []string{"collision", "idempotent", "External references", "dry_run"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("aglog_actor_remint description must mention %q: %q", want, desc)
+		}
+	}
+}
+
+// remintStructuredShape pins the review note: the MCP structured output is
+// the DOMAIN RemintResult exactly — from/to/sessions/activities/actors/
+// identity_entries/state_file/dry_run — and never the CLI-only
+// state_file_would_change field, so CLI and MCP results stay comparable.
+func remintStructuredShape(t *testing.T, structured map[string]any) {
+	t.Helper()
+	want := map[string]bool{
+		"from": false, "to": false, "sessions": false, "activities": false,
+		"actors": false, "identity_entries": false, "state_file": false, "dry_run": false,
+	}
+	for k := range structured {
+		if _, ok := want[k]; !ok {
+			t.Fatalf("aglog_actor_remint structured output carries non-domain key %q: %v", k, structured)
+		}
+		want[k] = true
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Fatalf("aglog_actor_remint structured output missing domain key %q: %v", k, structured)
+		}
+	}
+	if _, ok := structured["state_file_would_change"]; ok {
+		t.Fatalf("aglog_actor_remint must not expose the CLI-only state_file_would_change: %v", structured)
+	}
+}
+
+// TestMCPActorRemintRoundTrip is the live in-memory gate: dry-run reports
+// the plan with zero writes, apply rewrites the graph and state file, and
+// the source-absent re-run is the idempotent repair.
+func TestMCPActorRemintRoundTrip(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	seed := seedRemintGraph(t, c)
+	cs := newMCPSession(t)
+
+	// Dry run: the plan, zero writes, no state change.
+	beforeCommits := len(commitLog(t, c))
+	beforeState, err := os.ReadFile(StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := mcpCall(t, cs, "aglog_actor_remint", map[string]any{
+		"from": seed.Source, "to": seed.Target, "dry_run": true,
+	})
+	structured := mcpStructuredMap(t, res)
+	remintStructuredShape(t, structured)
+	if structured["from"] != seed.Source || structured["to"] != seed.Target || structured["dry_run"] != true ||
+		structured["sessions"] != json.Number("1") || structured["activities"] != json.Number("1") ||
+		structured["actors"] != json.Number("1") || structured["identity_entries"] != json.Number("2") ||
+		structured["state_file"] != true {
+		t.Fatalf("dry-run plan wrong: %v", structured)
+	}
+	if _, found, _ := c.GetOne(seed.Source); !found {
+		t.Fatal("dry-run deleted the source")
+	}
+	if _, found, _ := c.GetOne(seed.Target); found {
+		t.Fatal("dry-run created the target")
+	}
+	if len(commitLog(t, c)) != beforeCommits {
+		t.Fatal("dry-run wrote a commit")
+	}
+	afterState, _ := os.ReadFile(StateFile)
+	if string(afterState) != string(beforeState) {
+		t.Fatal("dry-run rewrote state")
+	}
+
+	// Apply: one atomic rewrite, state file repaired to the target id.
+	res = mcpCall(t, cs, "aglog_actor_remint", map[string]any{
+		"from": seed.Source, "to": seed.Target,
+	})
+	structured = mcpStructuredMap(t, res)
+	remintStructuredShape(t, structured)
+	if structured["dry_run"] != false || structured["state_file"] != true {
+		t.Fatalf("apply result wrong: %v", structured)
+	}
+	if _, found, _ := c.GetOne(seed.Source); found {
+		t.Fatal("apply must delete the source actor")
+	}
+	target, found, err := c.GetOne(seed.Target)
+	if err != nil || !found {
+		t.Fatalf("apply must create the target: found=%v err=%v", found, err)
+	}
+	if str(target, "instance_of") != seed.Harness || str(target, "operated_by") != seed.Owner {
+		t.Fatalf("target must preserve harness and owner: %v", target)
+	}
+	if st := remintState(t); st.Actor != seed.Target {
+		t.Fatalf("state actor = %q, want %q", st.Actor, seed.Target)
+	}
+
+	// Idempotent re-run (source absent): no graph changes, no commit.
+	beforeCommits = len(commitLog(t, c))
+	res = mcpCall(t, cs, "aglog_actor_remint", map[string]any{
+		"from": seed.Source, "to": seed.Target,
+	})
+	structured = mcpStructuredMap(t, res)
+	remintStructuredShape(t, structured)
+	if structured["sessions"] != json.Number("0") || structured["activities"] != json.Number("0") ||
+		structured["actors"] != json.Number("0") || structured["identity_entries"] != json.Number("0") ||
+		structured["state_file"] != false {
+		t.Fatalf("idempotent re-run must report no changes: %v", structured)
+	}
+	if len(commitLog(t, c)) != beforeCommits {
+		t.Fatal("idempotent re-run wrote a commit")
+	}
+	if _, found, _ := c.GetOne(seed.Source); found {
+		t.Fatal("idempotent re-run must not recreate the legacy actor")
+	}
+}
+
+// TestMCPActorRemintRefusals pins the MCP refusal set: target collision
+// and malformed id shapes are tool errors with zero writes, and from/to
+// are schema-required.
+func TestMCPActorRemintRefusals(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	seed := seedRemintGraph(t, c)
+	cs := newMCPSession(t)
+
+	// Target collision: refused, zero writes (no commit, source intact,
+	// target untouched, state file untouched).
+	if _, err := c.Post([]map[string]any{
+		{"@type": "Actor", "@id": seed.Target, "name": "already here", "actor_type": "agent",
+			"operated_by": seed.Owner},
+	}, "tester", "target collision", false); err != nil {
+		t.Fatal(err)
+	}
+	beforeCommits := len(commitLog(t, c))
+	beforeState, _ := os.ReadFile(StateFile)
+	mcpExpectError(t, cs, "aglog_actor_remint", map[string]any{
+		"from": seed.Source, "to": seed.Target,
+	}, "collision")
+	if len(commitLog(t, c)) != beforeCommits {
+		t.Fatal("collision wrote a commit")
+	}
+	if _, found, _ := c.GetOne(seed.Source); !found {
+		t.Fatal("collision deleted the source")
+	}
+	afterTarget, _, _ := c.GetOne(seed.Target)
+	if str(afterTarget, "name") != "already here" {
+		t.Fatalf("collision overwrote the target: %v", afterTarget)
+	}
+	afterState, _ := os.ReadFile(StateFile)
+	if string(afterState) != string(beforeState) {
+		t.Fatal("collision rewrote state")
+	}
+
+	// Malformed id shapes are refused by the shared domain validation.
+	for _, args := range []map[string]any{
+		{"from": "hermes", "to": seed.Target},
+		{"from": seed.Source, "to": "Actor/jamie"},
+		{"from": seed.Source, "to": "Actor/jamie/other"},
+		{"from": seed.Source, "to": seed.Target, "extra": true},
+	} {
+		res := mcpCall(t, cs, "aglog_actor_remint", args)
+		if !res.IsError {
+			t.Fatalf("malformed re-mint input must be refused: %v", args)
+		}
+	}
+
+	// from/to are schema-required.
+	for _, args := range []map[string]any{
+		{"to": seed.Target},
+		{"from": seed.Source},
+	} {
+		res := mcpCall(t, cs, "aglog_actor_remint", args)
+		if !res.IsError {
+			t.Fatalf("missing required re-mint input must be refused: %v", args)
+		}
+	}
+}
+
+// TestMCPSessionSchema008 is the schema-dump gate for the aglog_session
+// start additions (spec §3.2): harness, reasoning_level, provider_endpoint
+// and provider_kind are declared, reasoning_level stays a plain string
+// (NOT an enum) and the schema keeps additionalProperties:false.
+func TestMCPSessionSchema008(t *testing.T) {
+	cs := newMCPSession(t)
+	schema, desc := mcpToolSchema(t, cs, "aglog_session")
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("aglog_session top-level schema must keep additionalProperties:false, got %v", schema["additionalProperties"])
+	}
+	props := mcpSchemaProps(t, schema)
+	for _, p := range []string{"action", "project", "actor", "actor_type", "model", "provider",
+		"harness", "reasoning_level", "provider_endpoint", "provider_kind"} {
+		if _, ok := props[p]; !ok {
+			t.Errorf("aglog_session schema missing %q: %v", p, props)
+		}
+	}
+	rl, ok := props["reasoning_level"].(map[string]any)
+	if !ok {
+		t.Fatalf("reasoning_level schema = %T %v", props["reasoning_level"], props["reasoning_level"])
+	}
+	if _, hasEnum := rl["enum"]; hasEnum {
+		t.Errorf("session reasoning_level must NOT be an enum: %v", rl)
+	}
+	if typ, hasType := rl["type"]; !hasType || typ != "string" {
+		t.Errorf("session reasoning_level must be a plain string, got type %v", typ)
+	}
+	for _, want := range []string{"harness", "reasoning_level", "ModelUsage", "legacy"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("aglog_session description must mention %q: %q", want, desc)
+		}
+	}
+}
+
+// TestMCPSessionStartTelemetry008 is the live in-memory gate for the
+// session-start dual write (spec §3.2): the 008 params upsert
+// Provider/Model/AgentHarness, maintain the legacy Session strings and
+// create exactly one session-level ModelUsage — all in the one
+// transaction.
+func TestMCPSessionStartTelemetry008(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	// A human owner exists first so alice/hermes is its owned agent.
+	task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Session Owner")
+	before := len(commitLog(t, c))
+	cs := newMCPSession(t)
+
+	res := mcpCall(t, cs, "aglog_session", map[string]any{
+		"action":            "start",
+		"actor":             "alice/hermes",
+		"project":           "MCP Session 008",
+		"model":             "GPT-4",
+		"provider":          "OpenAI",
+		"provider_endpoint": "  https://api.openai.com/v1  ",
+		"provider_kind":     "cloud",
+		"reasoning_level":   " high ",
+		"harness":           "claude-code",
+	})
+	var out mcpSessionOut
+	mcpDecode(t, res, &out)
+	if !strings.HasPrefix(out.ID, "Session/") {
+		t.Fatalf("session id = %q", out.ID)
+	}
+	if got := len(commitLog(t, c)) - before; got != 1 {
+		t.Fatalf("session start must be one transaction, got %d commits", got)
+	}
+
+	sdoc := task3SessionDoc(t, c, out.ID)
+	if str(sdoc, "model") != "GPT-4" || str(sdoc, "provider") != "OpenAI" {
+		t.Fatalf("legacy session telemetry lost: %v", sdoc)
+	}
+	pdoc := task3SessionDoc(t, c, "Provider/openai")
+	if str(pdoc, "name") != "OpenAI" || str(pdoc, "endpoint") != "https://api.openai.com/v1" ||
+		str(pdoc, "kind") != "cloud" {
+		t.Fatalf("provider upsert wrong: %v", pdoc)
+	}
+	if str(task3SessionDoc(t, c, "Model/openai/gpt-4"), "provider") != "Provider/openai" {
+		t.Fatal("model upsert must carry the provider edge")
+	}
+	if str(task3SessionDoc(t, c, "AgentHarness/claude-code"), "name") != "claude-code" {
+		t.Fatal("explicit harness must be upserted")
+	}
+	if str(task3SessionDoc(t, c, "Actor/alice/hermes"), "instance_of") != "AgentHarness/claude-code" {
+		t.Fatal("actor instance_of must be set from the explicit harness")
+	}
+
+	usages, err := c.ModelUsages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usages) != 1 {
+		t.Fatalf("want exactly one session-level usage, got %d", len(usages))
+	}
+	u := usages[0]
+	if u.ModelID() != "Model/openai/gpt-4" || u.SessionID() != out.ID ||
+		u.At() != str(sdoc, "started_at") || u.ReasoningLevel() != "high" {
+		t.Fatalf("session-level usage wrong: %+v", u)
+	}
+	if _, ok := u.Raw()["activity"]; ok {
+		t.Fatalf("session-level usage must omit activity: %v", u.Raw())
+	}
+
+	st, found, err := ReadState()
+	if err != nil || !found {
+		t.Fatalf("state: found=%v err=%v", found, err)
+	}
+	if st.SessionID != out.ID || st.Actor != "alice/hermes" || st.ProjectID != "Project/mcp-session-008" {
+		t.Fatalf("state = %+v, want session %s", st, out.ID)
+	}
+}
+
+// TestMCPSessionStartValidation008 pins the 008 refusal set with zero
+// writes: reasoning without model+provider, provider metadata without a
+// provider, malformed endpoints and a harness on a human actor are all
+// rejected before any Session/Provider/Model/AgentHarness/ModelUsage
+// write.
+func TestMCPSessionStartValidation008(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	cs := newMCPSession(t)
+
+	baselineCommits := len(commitLog(t, c))
+	assertNoWrites := func(label string, args map[string]any, wantSub string) {
+		t.Helper()
+		mcpExpectError(t, cs, "aglog_session", args, wantSub)
+		if len(commitLog(t, c)) != baselineCommits ||
+			mcpUsageCount(t, c, "Session") != 0 ||
+			mcpUsageCount(t, c, "Provider") != 0 ||
+			mcpUsageCount(t, c, "Model") != 0 ||
+			mcpUsageCount(t, c, "AgentHarness") != 0 ||
+			mcpUsageCount(t, c, "ModelUsage") != 0 {
+			t.Fatalf("%s: invalid session start left partial writes", label)
+		}
+	}
+
+	assertNoWrites("reasoning without model/provider", map[string]any{
+		"action": "start", "actor": "r01", "project": "No Model", "reasoning_level": "high",
+	}, "requires both")
+	assertNoWrites("endpoint without provider", map[string]any{
+		"action": "start", "actor": "r02", "project": "No Provider", "provider_endpoint": "https://x.example.com",
+	}, "provider endpoint requires a provider")
+	assertNoWrites("kind without provider", map[string]any{
+		"action": "start", "actor": "r03", "project": "No Provider Kind", "provider_kind": "cloud",
+	}, "provider kind requires a provider")
+	for _, ep := range []string{
+		"ftp://example.com", "https://", "http://user@example.com",
+		"https://example.com?x=1", "https://example.com#frag",
+	} {
+		assertNoWrites("malformed endpoint "+ep, map[string]any{
+			"action": "start", "actor": "r04", "project": "Bad Endpoint",
+			"provider": "P", "model": "M", "provider_endpoint": ep,
+		}, "invalid provider endpoint")
+	}
+	assertNoWrites("human harness", map[string]any{
+		"action": "start", "actor": "r05", "actor_type": "human", "project": "Human Harness", "harness": "h",
+	}, "harness is valid only for non-human actors")
+}
+
+// TestMCPLinkDescriptionModelUsage pins the aglog_link description note:
+// a ModelUsage subject is refused with the exact domain message.
+func TestMCPLinkDescriptionModelUsage(t *testing.T) {
+	cs := newMCPSession(t)
+	_, desc := mcpToolSchema(t, cs, "aglog_link")
+	if !strings.Contains(desc, "ModelUsage is not a valid link subject") {
+		t.Fatalf("aglog_link description must document the ModelUsage subject rejection verbatim: %q", desc)
+	}
+}
+
+// TestMCPLinkRejectsModelUsageSubject is the live in-memory gate for the
+// spec's /link rule: a ModelUsage subject is a tool error with the exact
+// message, and the stored ModelUsage.session is left unchanged (zero
+// writes).
+func TestMCPLinkRejectsModelUsageSubject(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	st := task3SessionStart(t, "--actor", "alice", "--actor-type", "human", "--project", "MCP Link Subject")
+	cs := newMCPSession(t)
+
+	res := mcpCall(t, cs, "aglog_usage", map[string]any{
+		"provider": "P", "model": "M", "session": st.SessionID,
+	})
+	usageID := mcpStructuredMap(t, res)["usage"].(string)
+
+	before, _, _ := c.GetOne(usageID)
+	beforeCommits := len(commitLog(t, c))
+	mcpExpectError(t, cs, "aglog_link", map[string]any{
+		"subject": usageID, "predicate": "session", "object": st.SessionID,
+	}, "ModelUsage is not a valid link subject")
+	after, _, _ := c.GetOne(usageID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("rejected link mutated ModelUsage: before=%v after=%v", before, after)
+	}
+	if str(after, "session") != st.SessionID {
+		t.Fatalf("ModelUsage.session must be unchanged, got %q", str(after, "session"))
+	}
+	if len(commitLog(t, c)) != beforeCommits {
+		t.Fatal("rejected ModelUsage link wrote a commit")
+	}
 }
