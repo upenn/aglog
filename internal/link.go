@@ -8,6 +8,11 @@ import (
 	"strings"
 )
 
+// ErrInvalidSubject marks a link subject class that is structural and not
+// curatable (currently ModelUsage). The Desktop API maps this to
+// 400 invalid_subject; the CLI prints the exact message.
+var ErrInvalidSubject = errors.New("invalid subject")
+
 // predicateCardinality: true = Set (append, dedup), false = single-valued (overwrite).
 // Covers every edge the schema defines that is curatable post-hoc, including
 // Session.actor + Activity.actors (Task 18g — "actor" replaced "agent"),
@@ -66,6 +71,12 @@ func ApplyLink(c *Client, subject, pred, object, author string) (string, error) 
 	}
 	if !found {
 		return "", sentinelErrorf(ErrNotFound, "subject %s not found", subject)
+	}
+	// ModelUsage is a structural usage record, not a curatable graph
+	// subject: rewiring it would corrupt the provider/model/session
+	// telemetry. Reject it before reading the object or issuing a write.
+	if typeOf(doc) == "ModelUsage" {
+		return "", sentinelErrorf(ErrInvalidSubject, "ModelUsage is not a valid link subject")
 	}
 	if _, found, err := c.GetOne(object); err != nil {
 		return "", err

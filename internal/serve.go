@@ -373,6 +373,11 @@ func BuildMux(c *Client, token string) *http.ServeMux {
 			switch {
 			case errors.Is(err, ErrPredicateNotAllowed):
 				writeErr(w, http.StatusBadRequest, "predicate_not_allowed", err.Error())
+			case errors.Is(err, ErrInvalidSubject):
+				// Spec §3.2: a ModelUsage subject is rejected with 400
+				// invalid_subject — never rewired, and never a server
+				// error (the sentinel is not a fault).
+				writeErr(w, http.StatusBadRequest, "invalid_subject", err.Error())
 			case errors.Is(err, ErrNotFound):
 				writeErr(w, http.StatusNotFound, "not_found", err.Error())
 			default:

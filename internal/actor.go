@@ -223,6 +223,17 @@ func ensureActor(c *Client, b *writeBatch, name, actorType string) (string, erro
 	if id != "" {
 		return id, nil
 	}
+	// Bare-agent guard (migration 008): once a legacy Actor/<slug> has
+	// been re-minted, a declaration that would recreate that exact legacy
+	// node must not silently fork the agent away from its owner-qualified
+	// identity. This is deliberately narrow: it fires only for an
+	// agent-typed declaration of the bare/exact legacy shape, and only
+	// when a qualified Actor/<owner>/<slug> agent exists. Existing actors
+	// (including handles), owner/agent declarations, humans and
+	// automation are untouched.
+	if err := guardLegacyAgentCreation(c, name, actorType); err != nil {
+		return "", err
+	}
 	doc := map[string]any{"@type": "Actor", "actor_type": actorType}
 	if owner, agent, qualified := splitOwnerAgent(name); qualified {
 		ownerID, err := resolveOwnerID(c, owner)
@@ -252,6 +263,80 @@ func ensureActor(c *Client, b *writeBatch, name, actorType string) (string, erro
 		}
 	}
 	return id, nil
+}
+
+// guardLegacyAgentCreation refuses to recreate a re-minted legacy
+// Actor/<slug> as an agent when owner-qualified Actor/<owner>/<slug>
+// agents exist. It runs only after findActor has failed, so a declaration
+// that resolves to any existing actor (exact id or handle) is never
+// blocked. The candidate shape is deliberately narrow:
+//
+//   - bare "hermes" (the normal write-path declaration), and
+//   - exact "Actor/hermes" (which otherwise falls through to the
+//     slash-form error).
+//
+// Owner/agent declarations, humans and automation are not candidates.
+func guardLegacyAgentCreation(c *Client, name, actorType string) error {
+	if actorType != "agent" {
+		return nil
+	}
+	candidate, ok := legacyAgentCandidate(name)
+	if !ok {
+		return nil
+	}
+	// The caller already ran findActor; this second existence check keeps
+	// the guard honest under a concurrent creator. A legacy actor that
+	// exists is always allowed (the guard must not become a blanket ban).
+	if _, found, err := c.GetOne(candidate); err != nil {
+		return err
+	} else if found {
+		return nil
+	}
+	actors, err := c.Actors()
+	if err != nil {
+		return err
+	}
+	slug := strings.TrimPrefix(candidate, "Actor/")
+	qualified := make([]string, 0, 2)
+	for _, a := range actors {
+		if a.ActorType() != "agent" {
+			continue
+		}
+		parts := strings.Split(a.ID(), "/")
+		if len(parts) == 3 && parts[0] == "Actor" && parts[1] != "" && parts[2] == slug {
+			qualified = append(qualified, a.ID())
+		}
+	}
+	if len(qualified) == 0 {
+		return nil
+	}
+	sort.Strings(qualified)
+	return fmt.Errorf(
+		"actor %q would recreate legacy %s after re-mint; owner-qualified agent(s) exist: %s — declare owner/agent (for example %s) or an exact Actor/<owner>/<agent> id",
+		name, candidate, strings.Join(qualified, ", "),
+		strings.TrimPrefix(qualified[0], "Actor/"))
+}
+
+// legacyAgentCandidate returns the legacy Actor/<slug> id a declaration
+// would create, when it has one of the two guarded shapes. A qualified
+// owner/agent declaration is not a legacy candidate.
+func legacyAgentCandidate(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "Actor/") {
+		parts := strings.Split(name, "/")
+		if len(parts) == 2 && parts[1] != "" {
+			return name, true
+		}
+		return "", false
+	}
+	if strings.Contains(name, "/") {
+		return "", false
+	}
+	id, err := ActorID(name)
+	if err != nil {
+		return "", false // the ordinary creation path reports the bad name
+	}
+	return id, true
 }
 
 // --- identity declaration ------------------------------------------------------
@@ -439,14 +524,16 @@ func actorAdoptCmd(args []string) error {
 // surface; the project precedents are `project rename`/`project merge`).
 func CmdActor(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: aglog actor identity --actor <actor> --handle <handle> [--context <context>] | adopt --owner <human>")
+		return errors.New("usage: aglog actor identity --actor <actor> --handle <handle> [--context <context>] | adopt --owner <human> | remint --from Actor/<slug> --to Actor/<owner-slug>/<agent-slug> [--dry-run]")
 	}
 	switch args[0] {
 	case "identity":
 		return actorIdentityCmd(args[1:])
 	case "adopt":
 		return actorAdoptCmd(args[1:])
+	case "remint":
+		return actorRemintCmd(args[1:])
 	default:
-		return fmt.Errorf("unknown actor subcommand %q (allowed: identity|adopt)", args[0])
+		return fmt.Errorf("unknown actor subcommand %q (allowed: identity|adopt|remint)", args[0])
 	}
 }

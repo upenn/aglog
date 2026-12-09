@@ -229,6 +229,55 @@ func TestApplyLinkSentinelsLive(t *testing.T) {
 	}
 }
 
+// TestServeLinkInvalidSubject pins the spec §3.2 ModelUsage-subject
+// rejection through the HTTP surface: POST /api/v1/link must answer
+// 400 invalid_subject with the exact contract message — even when the
+// predicate is whitelisted (session) and the object exists — and the
+// refused write must leave ModelUsage.session unchanged. RED before the
+// serve mapping: ErrInvalidSubject fell to the 500 default.
+func TestServeLinkInvalidSubject(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	docs := []map[string]any{
+		{"@type": "Actor", "@id": "Actor/jamie", "name": "Jamie", "actor_type": "human"},
+		{"@type": "Session", "@id": "Session/one", "actor": "Actor/jamie", "started_at": nowUTC()},
+		{"@type": "Session", "@id": "Session/two", "actor": "Actor/jamie", "started_at": nowUTC()},
+		{"@type": "Provider", "@id": "Provider/openai", "name": "OpenAI"},
+		{"@type": "Model", "@id": "Model/openai/gpt-4", "name": "GPT-4", "provider": "Provider/openai"},
+		{"@type": "ModelUsage", "@id": "ModelUsage/u1", "model": "Model/openai/gpt-4",
+			"session": "Session/one", "at": nowUTC()},
+	}
+	if _, err := c.Post(docs, "tester", "seed usage link subject", false); err != nil {
+		t.Fatal(err)
+	}
+	before, found, err := c.GetOne("ModelUsage/u1")
+	if err != nil || !found {
+		t.Fatalf("usage missing: found=%v err=%v", found, err)
+	}
+	ts := httptest.NewServer(BuildMux(NewClient(LoadConfig()), ""))
+	t.Cleanup(ts.Close)
+	code, body := httpPostJSON(t, ts.URL+"/api/v1/link", map[string]string{
+		"subject": "ModelUsage/u1", "predicate": "session", "object": "Session/two",
+		"author": "desktop",
+	})
+	if code != 400 || !strings.Contains(body, `"code": "invalid_subject"`) {
+		t.Fatalf("ModelUsage /link subject must 400 invalid_subject: %d %s", code, body)
+	}
+	if !strings.Contains(body, "ModelUsage is not a valid link subject") {
+		t.Fatalf("exact contract message missing: %d %s", code, body)
+	}
+	after, found, err := c.GetOne("ModelUsage/u1")
+	if err != nil || !found {
+		t.Fatalf("usage lost: found=%v err=%v", found, err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("rejected /link mutated ModelUsage: before=%v after=%v", before, after)
+	}
+	if str(after, "session") != "Session/one" {
+		t.Fatalf("ModelUsage.session must stay Session/one, got %q", str(after, "session"))
+	}
+}
+
 // TestReviewDefaultWindow pins the /review default window (spec §3.2:
 // days defaults to 7 — the same default as the CLI's `aglog review`).
 func TestReviewDefaultWindow(t *testing.T) {
