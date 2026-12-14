@@ -603,7 +603,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	// 18e, + IdentityEntry, migration 006 — the handle entries materialize
 	// into Actor nodes, never graph nodes — + the four migration-008
 	// shared model-telemetry classes)
-	q := graphWoqlQuery(GraphOptions{}, "", nil)
+	q := graphWoqlQuery(GraphOptions{}, "", nil, nil)
 	ors := q["or"].([]map[string]any)
 	if len(ors) != 13 {
 		t.Fatalf("expected 13 type branches, got %d", len(ors))
@@ -641,7 +641,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	}
 
 	// project filter: session branch pins project, activity/knowledge chain through S/A
-	q = graphWoqlQuery(GraphOptions{ProjectID: "Project/p1"}, "", testClosure)
+	q = graphWoqlQuery(GraphOptions{ProjectID: "Project/p1"}, "", testClosure, nil)
 	ors = q["or"].([]map[string]any)
 	if len(ors) != 13 {
 		t.Fatalf("expected 13 type branches, got %d", len(ors))
@@ -810,7 +810,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	// project + days: the days window stays on Activity/Knowledge only —
 	// untyped-node scope disjuncts carry no days condition (spec: days
 	// limits Activity/Knowledge nodes; untyped nodes are not windowed).
-	q = graphWoqlQuery(GraphOptions{ProjectID: "Project/p1"}, "2026-11-24T12:00:00Z", testClosure)
+	q = graphWoqlQuery(GraphOptions{ProjectID: "Project/p1"}, "2026-11-24T12:00:00Z", testClosure, nil)
 	ors = q["or"].([]map[string]any)
 	hasGte := func(cond map[string]any) bool {
 		and, ok := cond["and"].([]map[string]any)
@@ -853,7 +853,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 	}
 
 	// days filter: Gte with a typed dateTime literal on activity+knowledge branches
-	q = graphWoqlQuery(GraphOptions{}, "2026-11-24T12:00:00Z", nil)
+	q = graphWoqlQuery(GraphOptions{}, "2026-11-24T12:00:00Z", nil, nil)
 	ors = q["or"].([]map[string]any)
 	for _, i := range []int{3, 4} {
 		conds := ors[i]["and"].([]map[string]any)
@@ -867,7 +867,7 @@ func TestGraphWoqlQueryAST(t *testing.T) {
 		}
 	}
 	// unfiltered branches must NOT carry a days condition
-	q = graphWoqlQuery(GraphOptions{}, "2026-11-24T12:00:00Z", nil)
+	q = graphWoqlQuery(GraphOptions{}, "2026-11-24T12:00:00Z", nil, nil)
 	ors = q["or"].([]map[string]any)
 	for _, i := range []int{0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12} {
 		if conds := ors[i]["and"].([]map[string]any); len(conds) != 2 {

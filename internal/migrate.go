@@ -1098,7 +1098,7 @@ var migration007 = Migration{
 }
 
 // migrations is the ordered, append-only registry.
-var migrations = []Migration{migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008}
+var migrations = []Migration{migration001, migration002, migration003, migration004, migration005, migration006, migration007, migration008, migration009}
 
 // migrationByID resolves one registry entry.
 func migrationByID(id string) (Migration, bool) {

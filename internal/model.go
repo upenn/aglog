@@ -477,7 +477,7 @@ func (d Activity) MarshalJSON() ([]byte, error) { return json.Marshal(d.Raw()) }
 // --- Concept ---
 
 type Concept struct {
-	id, label, description string
+	id, label, description, parent string
 }
 
 func (d Concept) ID() string          { return d.id }
@@ -485,14 +485,22 @@ func (d Concept) Type() string        { return "Concept" }
 func (d Concept) Label() string       { return d.label }
 func (d Concept) Description() string { return d.description }
 
+// ParentID is the concept hierarchy edge (migration 009) — the
+// Concept→Concept parent, empty when the concept is top-level.
+func (d Concept) ParentID() string { return d.parent }
+
 func parseConcept(raw map[string]any) Concept {
-	return Concept{id: str(raw, "@id"), label: str(raw, "label"), description: str(raw, "description")}
+	return Concept{id: str(raw, "@id"), label: str(raw, "label"), description: str(raw, "description"),
+		parent: str(raw, "parent")}
 }
 
 func (d Concept) Raw() map[string]any {
 	raw := map[string]any{"@type": "Concept", "@id": d.id, "label": d.label}
 	if d.description != "" {
 		raw["description"] = d.description
+	}
+	if d.parent != "" {
+		raw["parent"] = d.parent
 	}
 	return raw
 }

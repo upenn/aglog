@@ -315,6 +315,14 @@ func BuildGraph(actors []Actor, projects []Project, sessions []Session, activiti
 		}
 		link(k.ID(), "supersedes", k.Supersedes())
 	}
+	// Concept.parent (migration 009): the concept hierarchy edge —
+	// single-valued (replace semantics via `aglog link parent`), the
+	// predicate shared with Session→Session delegation. Like every
+	// BuildGraph link, both endpoints must be in the node set
+	// (project scope suppresses out-of-set targets).
+	for _, cpt := range concepts {
+		link(cpt.ID(), "parent", cpt.ParentID())
+	}
 	// Exactly three Repository link predicates (Task 18e):
 	// Project.repositories, Session.repository, Artifact.repository.
 	for _, p := range projects {
@@ -428,14 +436,19 @@ func fetchGraph(opts GraphOptions, head func() (string, error), query graphQuery
 		ref = resolved
 	}
 	var artifactClosure []string
+	var conceptParentClosure []string
 	if opts.ProjectID != "" {
 		var err error
 		artifactClosure, err = resolveArtifactClosureWith(query, opts.ProjectID, ref)
 		if err != nil {
 			return GraphJSON{}, err
 		}
+		conceptParentClosure, err = resolveConceptParentClosureWith(query, opts.ProjectID, ref)
+		if err != nil {
+			return GraphJSON{}, err
+		}
 	}
-	bindings, err := query(graphWoqlQuery(opts, cutoff, artifactClosure), ref)
+	bindings, err := query(graphWoqlQuery(opts, cutoff, artifactClosure, conceptParentClosure), ref)
 	if err != nil {
 		return GraphJSON{}, err
 	}
@@ -512,8 +525,10 @@ func buildGraphFromDocs(docs []map[string]any, projectScoped ...bool) GraphJSON 
 // IdentityEntry) are NOT unconditional under a project scope — that was the
 // leak: every project graph carried the whole database's untyped nodes.
 // They are scoped to the project's own linked subgraph:
-//   - Concept: an in-scope Activity mentions it OR in-scope Knowledge is
-//     about it
+//   - Concept: the resolved in-scope + ancestor closure (migration 009:
+//     seeds via in-scope mentions/about plus every Concept.parent
+//     ancestor) as one Member filter; a nil closure (the legacy
+//     comparison seam) falls back to the direct relation
 //   - Artifact: the resolved object-closure id set (direct seeds plus the
 //     unbounded references|part_of reachability), as a Member filter
 //   - Repository: the scoped project's repositories rel, an in-scope
@@ -545,17 +560,17 @@ func buildGraphFromDocs(docs []map[string]any, projectScoped ...bool) GraphJSON 
 // artifactClosure is the resolved id set from resolveArtifactClosure; it is
 // ignored for All-Projects. graphWoqlQueryWithArtifactScope is the test seam
 // for substituting the legacy path-based scope.
-func graphWoqlQuery(opts GraphOptions, cutoff string, artifactClosure []string) map[string]any {
+func graphWoqlQuery(opts GraphOptions, cutoff string, artifactClosure, conceptClosure []string) map[string]any {
 	return graphWoqlQueryWithArtifactScope(opts, cutoff, func(v, _ string) map[string]any {
 		return graphArtifactScope(v, artifactClosure)
-	})
+	}, conceptClosure)
 }
 
 // graphWoqlQueryWithArtifactScope builds the query with an injected artifact
 // scope function. Production uses the resolved-closure Member condition;
 // tests use it to run the legacy PathPlus scope against the same fixtures and
 // prove node-set equivalence.
-func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactScope func(v, projectID string) map[string]any) map[string]any {
+func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactScope func(v, projectID string) map[string]any, conceptClosure []string) map[string]any {
 	var sessConds, actConds, knConds []map[string]any
 	var actorConds, projectConds, conceptConds, artifactConds, repoConds, identityConds []map[string]any
 	var providerConds, modelConds, modelUsageConds, harnessConds []map[string]any
@@ -575,16 +590,11 @@ func graphWoqlQueryWithArtifactScope(opts GraphOptions, cutoff string, artifactS
 		projectConds = append(projectConds,
 			woqlEquals(woqlNodeVar("D"), woqlNodeConst(p)))
 
-		// Concept: linked from an in-scope Activity (mentions) or
-		// in-scope Knowledge (about).
-		conceptConds = append(conceptConds, woqlOr(
-			graphScopeAnd(
-				woqlTriple(woqlNodeVar("CMA"), woqlNodeConst("mentions"), woqlValueVar("D")),
-				graphScopeActivity("CMA", "CMS", p)),
-			graphScopeAnd(
-				woqlTriple(woqlNodeVar("CK"), woqlNodeConst("about"), woqlValueVar("D")),
-				graphScopeKnowledge("CK", "CKA", "CKS", p)),
-		))
+		// Concept (migration 009): the resolved in-scope + ancestor
+		// closure as one Member filter (graphConceptScope). A nil
+		// closure (the legacy-comparison seam) falls back to the direct
+		// mentions/about relation — the pre-009 scope.
+		conceptConds = append(conceptConds, graphConceptScope("D", p, conceptClosure))
 
 		// Artifact: the resolved object-closure id set (migration 007).
 		// Direct seeds are produced/mentions/about (the pre-007 rule),
@@ -921,6 +931,90 @@ func graphArtifactEdges() map[string]any {
 			woqlTriple(woqlNodeVar("From"), woqlNodeConst("part_of"), woqlValueVar("To")),
 		),
 	)
+}
+
+// graphConceptDirect binds the concept variable v to a concept directly
+// linked into the project's scope: an in-scope Activity mentions it or
+// in-scope Knowledge is about it — the pre-009 Concept branch relation.
+// The variable prefix v keeps every join variable distinct per invocation
+// (WOQL variables join).
+func graphConceptDirect(v, projectID string) map[string]any {
+	return woqlOr(
+		graphScopeAnd(
+			woqlTriple(woqlNodeVar(v+"CMA"), woqlNodeConst("mentions"), woqlValueVar(v)),
+			graphScopeActivity(v+"CMA", v+"CMS", projectID)),
+		graphScopeAnd(
+			woqlTriple(woqlNodeVar(v+"CK"), woqlNodeConst("about"), woqlValueVar(v)),
+			graphScopeKnowledge(v+"CK", v+"CKA", v+"CKAS", projectID)),
+	)
+}
+
+// graphConceptSeed is the in-scope concept relation constrained to
+// Concept-typed objects (mentions/about are Concept-valued in the schema;
+// the constraint is the same defensive rdf:type mechanism as
+// graphArtifactSeed).
+func graphConceptSeed(projectID string) map[string]any {
+	return woqlAnd(
+		graphConceptDirect("Seed", projectID),
+		woqlTriple(woqlNodeVar("Seed"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:Concept")),
+	)
+}
+
+// graphConceptScope is the complete project-scoped concept condition
+// (migration 009): the resolved ancestor-closure id set (in-scope seeds
+// plus every Concept.parent ancestor) as one Member filter — the
+// graphArtifactScope shape. A nil closure (the legacy-comparison seam)
+// falls back to the direct relation.
+func graphConceptScope(v, projectID string, closure []string) map[string]any {
+	if closure == nil {
+		return graphConceptDirect(v, projectID)
+	}
+	return woqlMember(woqlNodeVar(v), woqlNodeValueList(closure))
+}
+
+// graphConceptParentEdges binds Child/Parent to every Concept→Concept
+// parent edge in ONE query, both endpoints type-constrained (the same
+// rdf:type mechanism as graphArtifactEdges). parent is single-valued, so
+// one row per child; the resolver's seen-set BFS tolerates cycles anyway.
+func graphConceptParentEdges() map[string]any {
+	return woqlAnd(
+		woqlTriple(woqlNodeVar("Child"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:Concept")),
+		woqlTriple(woqlNodeVar("Parent"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:Concept")),
+		woqlTriple(woqlNodeVar("Child"), woqlNodeConst("parent"), woqlValueVar("Parent")),
+	)
+}
+
+// resolveConceptParentClosure computes the project-scoped concept set with
+// the migration-009 ancestor closure: in-scope seeds (mentions/about,
+// graphConceptSeed) plus every Concept.parent ancestor reachable from
+// them. Constant round trips (2 WOQL queries: seed + all parent edges)
+// and a local BFS — the resolveArtifactClosure shape. The parent chain is
+// single-valued, but the seen-set BFS makes a bad-link cycle hang-proof;
+// edges off the seed reach are never visited (the no-cross-project-leak
+// rule). ref pins both probes to the same commit as the main read.
+func resolveConceptParentClosureWith(query graphQueryFunc, projectID, ref string) ([]string, error) {
+	seedBindings, err := query(graphConceptSeed(projectID), ref)
+	if err != nil {
+		return nil, err
+	}
+	seeds := make([]string, 0, len(seedBindings))
+	for _, b := range seedBindings {
+		if id := woqlNodeString(b["Seed"]); id != "" {
+			seeds = append(seeds, id)
+		}
+	}
+	edgeBindings, err := query(graphConceptParentEdges(), ref)
+	if err != nil {
+		return nil, err
+	}
+	adj := make(map[string][]string, len(edgeBindings))
+	for _, b := range edgeBindings {
+		from, to := woqlNodeString(b["Child"]), woqlNodeString(b["Parent"])
+		if from != "" && to != "" {
+			adj[from] = append(adj[from], to)
+		}
+	}
+	return artifactClosureBFS(seeds, adj), nil
 }
 
 // CmdGraph prints node-link JSON, optionally limited to a recency window.

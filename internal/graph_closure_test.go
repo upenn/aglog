@@ -53,10 +53,14 @@ func TestFetchGraphSnapshotAndQueryCount(t *testing.T) {
 			f.refs = append(f.refs, ref)
 			f.queries = append(f.queries, q)
 			switch len(f.queries) {
-			case 1: // seed
+			case 1: // artifact seed
 				return []map[string]any{{"Seed": "Artifact/a"}}, nil
 			case 2: // all-artifact edges
 				return []map[string]any{{"From": "Artifact/a", "To": "Artifact/b"}}, nil
+			case 3: // concept seed (migration 009)
+				return []map[string]any{{"Seed": "Concept/c"}}, nil
+			case 4: // all Concept→Concept parent edges
+				return []map[string]any{{"Child": "Concept/c", "Parent": "Concept/p"}}, nil
 			default: // main graph
 				return nil, nil
 			}
@@ -76,8 +80,8 @@ func TestFetchGraphSnapshotAndQueryCount(t *testing.T) {
 	if headCalls != 1 {
 		t.Fatalf("head resolutions = %d, want 1", headCalls)
 	}
-	if len(f.queries) != 3 {
-		t.Fatalf("WOQL queries = %d, want 3 (seed + edges + main)", len(f.queries))
+	if len(f.queries) != 5 {
+		t.Fatalf("WOQL queries = %d, want 5 (artifact seed + edges + concept seed + edges + main)", len(f.queries))
 	}
 	for i, ref := range f.refs {
 		if ref != "head-commit" {
@@ -85,7 +89,7 @@ func TestFetchGraphSnapshotAndQueryCount(t *testing.T) {
 		}
 	}
 	// The main query's artifact branch must carry the BFS closure, sorted.
-	ors := f.queries[2]["or"].([]map[string]any)
+	ors := f.queries[4]["or"].([]map[string]any)
 	artifactConds := ors[6]["and"].([]map[string]any)
 	member := artifactConds[1]
 	if member["@type"] != "Member" {
@@ -108,8 +112,8 @@ func TestFetchGraphSnapshotAndQueryCount(t *testing.T) {
 	if headCalls != 0 {
 		t.Fatalf("explicit ref must not resolve head, calls = %d", headCalls)
 	}
-	if len(f.queries) != 3 {
-		t.Fatalf("WOQL queries = %d, want 3", len(f.queries))
+	if len(f.queries) != 5 {
+		t.Fatalf("WOQL queries = %d, want 5", len(f.queries))
 	}
 	for i, ref := range f.refs {
 		if ref != "explicit-ref" {
@@ -333,7 +337,7 @@ func fetchGraphLegacyPathForTest(c *Client, opts GraphOptions) (GraphJSON, error
 		cutoff = timeNowUTCAddDays(-opts.Days)
 	}
 	docs, err := c.woqlDocsAt(
-		graphWoqlQueryWithArtifactScope(opts, cutoff, graphArtifactScopePathForTest), opts.Ref)
+		graphWoqlQueryWithArtifactScope(opts, cutoff, graphArtifactScopePathForTest, nil), opts.Ref)
 	if err != nil {
 		return GraphJSON{}, err
 	}
@@ -490,7 +494,7 @@ func TestResolveArtifactClosureEquivalenceLive(t *testing.T) {
 	// Full node-set/link-set equivalence with the legacy PathPlus query.
 	for _, project := range []string{"Project/p1", "Project/p2"} {
 		oldDocs, err := c.woqlDocsAt(
-			graphWoqlQueryWithArtifactScope(GraphOptions{ProjectID: project}, "", graphArtifactScopePathForTest), "")
+			graphWoqlQueryWithArtifactScope(GraphOptions{ProjectID: project}, "", graphArtifactScopePathForTest, nil), "")
 		if err != nil {
 			t.Fatalf("%s legacy query: %v", project, err)
 		}
@@ -551,8 +555,8 @@ func TestFetchGraphEmptyClosureLive(t *testing.T) {
 		g, err = FetchGraph(c, GraphOptions{ProjectID: "Project/empty"})
 		return err
 	})
-	if queries != 3 {
-		t.Fatalf("empty-closure FetchGraph used %d WOQL queries, want 3", queries)
+	if queries != 5 {
+		t.Fatalf("empty-closure FetchGraph used %d WOQL queries, want 5 (artifact seed + edges + concept seed + edges + main)", queries)
 	}
 	nodes := graphNodeSet(g)
 	if !nodes["Project/empty"] {
@@ -899,8 +903,8 @@ func TestFetchGraphDenseClosureLive(t *testing.T) {
 				return err
 			})
 			elapsed := time.Since(start)
-			if queries != 3 {
-				t.Fatalf("FetchGraph used %d WOQL queries, want 3 (seed + edges + main)", queries)
+			if queries != 5 {
+				t.Fatalf("FetchGraph used %d WOQL queries, want 5 (artifact seed + edges + concept seed + edges + main)", queries)
 			}
 			artifacts := 0
 			for _, n := range g.Nodes {
@@ -962,8 +966,8 @@ func TestFetchGraphLongChainClosureLive(t *testing.T) {
 		return err
 	})
 	elapsed := time.Since(start)
-	if queries != 3 {
-		t.Fatalf("chain FetchGraph used %d WOQL queries, want 3 (seed + edges + main)", queries)
+	if queries != 5 {
+		t.Fatalf("chain FetchGraph used %d WOQL queries, want 5 (artifact seed + edges + concept seed + edges + main)", queries)
 	}
 	artifacts := 0
 	last := false

@@ -468,11 +468,13 @@ func TestBuildReviewFindingsProduction(t *testing.T) {
 	}
 }
 
-// TestAglogQueryV2UpgradeLive pins the v1→v2 migration path (Task 18f): a
-// database still carrying the v1 pin upgrades to v2 on the next review/init
-// via EnsureAglogQuery's Replace-on-drift — the stored document ends at
-// version 2 with the repo's exact AST (5 kinds incl. activity_without_outcome).
-func TestAglogQueryV2UpgradeLive(t *testing.T) {
+// TestAglogQueryVersionUpgradeLive pins the pinned-doc upgrade path: a
+// database still carrying the v1 pin upgrades to the repo's pinned version
+// on the next review/init via EnsureAglogQuery's Replace-on-drift — the
+// stored document ends at the repo version (3: 5 kinds incl.
+// activity_without_outcome, migration 009's has-children negation) with
+// the repo's exact AST.
+func TestAglogQueryVersionUpgradeLive(t *testing.T) {
 	c := testClient(t)
 	if err := c.CreateDB("aglog test", "throwaway"); err != nil {
 		t.Fatal(err)
@@ -494,8 +496,8 @@ func TestAglogQueryV2UpgradeLive(t *testing.T) {
 	if err := EnsureAglogQuery(c, ReviewQueryName, 1, string(v1JSON)); err != nil {
 		t.Fatal(err)
 	}
-	if ReviewQueryVersion != 2 {
-		t.Fatalf("repo must pin v2, got %d", ReviewQueryVersion)
+	if ReviewQueryVersion != 3 {
+		t.Fatalf("repo must pin v3, got %d", ReviewQueryVersion)
 	}
 	// next init/review upgrades the stored doc (Replace-on-drift)
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -506,11 +508,11 @@ func TestAglogQueryV2UpgradeLive(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("query doc missing: %v %v", found, err)
 	}
-	if v, _ := jsonInt(doc, "version"); v != 2 {
-		t.Fatalf("stored version must upgrade 1→2, got %v", doc["version"])
+	if v, _ := jsonInt(doc, "version"); v != 3 {
+		t.Fatalf("stored version must upgrade to the repo pin, got %v", doc["version"])
 	}
 	if str(doc, "ast") != ReviewQueryJSON() {
-		t.Fatal("stored ast must equal the repo v2 ReviewQueryJSON()")
+		t.Fatal("stored ast must equal the repo ReviewQueryJSON()")
 	}
 	var ast map[string]any
 	if err := json.Unmarshal([]byte(str(doc, "ast")), &ast); err != nil {

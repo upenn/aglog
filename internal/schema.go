@@ -180,6 +180,11 @@ func SchemaDocs() []map[string]any {
 		{"@type": "Class", "@id": "Concept", "@key": key,
 			"label":       "xsd:string",
 			"description": opt("xsd:string"),
+			// Concept hierarchy (migration 009): the single-valued
+			// parent edge — Concept→Concept, curated via
+			// `aglog link parent` (replace semantics; the predicate is
+			// shared with Session→Session delegation).
+			"parent": opt("Concept"),
 			// Embedding coverage (migration 003): concepts carry real prose
 			// (label + description) and now cluster semantically in /cluster.
 			"@metadata": embedding(

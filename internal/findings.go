@@ -85,19 +85,23 @@ func FetchReviewDocs(c *Client) (projects []Project, sessions []Session, activit
 // lexical string).
 const (
 	ReviewQueryName    = "review-findings"
-	ReviewQueryVersion = 2
+	ReviewQueryVersion = 3
 	ReviewQueryCutoff  = "Cutoff"
 )
 
-// orphanConceptQuery: a Concept with no mentions edge (from any Activity)
-// and no about edge (from any Knowledge). Not provides no bindings, so the
-// negation is a pure existence filter over the already-bound concept.
+// orphanConceptQuery: a Concept with no mentions edge (from any Activity),
+// no about edge (from any Knowledge), and no children (migration 009: a
+// concept another concept is parented under is curated structure, not an
+// orphan — the minted-umbrella class would otherwise flag forever). Not
+// provides no bindings, so the negations are pure existence filters over
+// the already-bound concept.
 func orphanConceptQuery() map[string]any {
 	return woqlAnd(
 		woqlTriple(woqlNodeVar("C"), woqlNodeConst("rdf:type"), woqlNodeConst("@schema:Concept")),
 		woqlTriple(woqlNodeVar("C"), woqlNodeConst("label"), woqlValueVar("Label")),
 		woqlNot(woqlTriple(woqlNodeVar("A"), woqlNodeConst("mentions"), woqlNodeVar("C"))),
 		woqlNot(woqlTriple(woqlNodeVar("K"), woqlNodeConst("about"), woqlNodeVar("C"))),
+		woqlNot(woqlTriple(woqlNodeVar("PC"), woqlNodeConst("parent"), woqlNodeVar("C"))),
 	)
 }
 
@@ -261,8 +265,17 @@ func FindingsFromDocs(projects []Project, sessions []Session, activities []Activ
 			usage[id]++
 		}
 	}
+	// Children (migration 009): a concept another concept is parented
+	// under is curated structure, not an orphan — matching the reference
+	// query's third negation.
+	hasChildren := map[string]bool{}
+	for _, cpt := range concepts {
+		if cpt.ParentID() != "" {
+			hasChildren[cpt.ParentID()] = true
+		}
+	}
 	for _, c := range concepts {
-		if usage[c.ID()] == 0 {
+		if usage[c.ID()] == 0 && !hasChildren[c.ID()] {
 			data = append(data, FindingData{Kind: KindOrphanConcept, Subject: c.ID(), Label: c.Label()})
 		}
 	}
