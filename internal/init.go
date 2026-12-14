@@ -53,6 +53,9 @@ func CmdInit(args []string) error {
 		if err := checkExistingDB008Gate(c, schema); err != nil {
 			return err
 		}
+		if err := checkExistingDB009Gate(c, schema); err != nil {
+			return err
+		}
 	}
 	if err := c.CreateDB("Agent Activity Graph", "Traceable, queryable log of agent work"); err != nil {
 		return err
@@ -197,4 +200,55 @@ func checkExistingDB008Gate(c *Client, schema []map[string]any) error {
 		return fmt.Errorf("database %s/%s is at migration 007; run `aglog migrate 008` first (init must not upgrade a populated database or seed MigrationRecord/008)", c.cfg.Account, c.cfg.DB)
 	}
 	return fmt.Errorf("database %s/%s is not at the canonical 008 schema — run `aglog migrate 008` first", c.cfg.Account, c.cfg.DB)
+}
+
+// checkExistingDB009Gate is init's migration-009 honest-resume gate for an
+// EXISTING database — the head-aware successor to the 008 gate. It runs
+// AFTER the 007/008 gates (which preserve every pre-007/008 refusal) and
+// returns nil only when applying the canonical schema and seeding records
+// is safe:
+//
+//   - genuinely empty schema (fresh/empty DB): init creates canonical head
+//     (009) directly and seeds the registry — there is no data to backfill;
+//   - canonical 009 with MigrationRecord/009: ordinary idempotent no-op;
+//   - canonical 008 with its record: REFUSE the init-time upgrade and direct
+//     the operator to `aglog migrate 009` (init must not add the 009 schema
+//     to a populated 008 database, nor seed a record for work it did not do);
+//   - canonical 009 without its record: REFUSE and direct the operator to
+//     `aglog migrate 009` (the migration resumes the unrecorded state: its
+//     state-check passes, the read-back gate re-verifies, the record lands —
+//     never seed it here);
+//   - anything else: refuse (run `aglog migrate 009` first).
+//
+// Without this gate a normal populated 008 database took the ordinary path:
+// ApplySchema(SchemaDocs()) added Concept.parent, then
+// SeedMigrationRecords certified 009 for a migration that never ran, and
+// `aglog migrate 009` then reported "already applied" (the 009 review's
+// blocker reproduction).
+func checkExistingDB009Gate(c *Client, schema []map[string]any) error {
+	nonContext := 0
+	for _, d := range schema {
+		if typeOf(d) != "@context" {
+			nonContext++
+		}
+	}
+	if nonContext == 0 {
+		return nil // genuinely fresh/empty: the ordinary create/seed path
+	}
+	if schemaHas009(schema) {
+		_, found, err := c.GetOne("MigrationRecord/009")
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+		return fmt.Errorf("database %s/%s has the canonical 009 schema but no MigrationRecord/009 — run `aglog migrate 009` to record it (init must not seed MigrationRecord/009)", c.cfg.Account, c.cfg.DB)
+	}
+	if _, found, err := c.GetOne("MigrationRecord/008"); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("database %s/%s is at migration 008; run `aglog migrate 009` first (init must not upgrade a populated database or seed MigrationRecord/009)", c.cfg.Account, c.cfg.DB)
+	}
+	return fmt.Errorf("database %s/%s is not at the canonical 009 schema — run `aglog migrate 009` first", c.cfg.Account, c.cfg.DB)
 }

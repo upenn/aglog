@@ -229,8 +229,8 @@ func TestMigration008Foundation_NativeApplyAndBackfill(t *testing.T) {
 	if dry.SchemaOperations != 5 {
 		t.Fatalf("schema_operations = %d, want 5 (four CreateClass + Actor.instance_of)", dry.SchemaOperations)
 	}
-	if !schemaDocsEqual(dry.PostSchema, SchemaDocs()) {
-		t.Fatalf("dry-run post-schema != SchemaDocs:\n%s", canonicalDocs(dry.PostSchema))
+	if !schemaDocsEqual(dry.PostSchema, schemaAs008(t)) {
+		t.Fatalf("dry-run post-schema != canonical 008:\n%s", canonicalDocs(dry.PostSchema))
 	}
 	if dry.BackfillPlan == nil {
 		t.Fatal("008 dry-run must carry the backfill plan")
@@ -623,7 +623,9 @@ func TestMigration008Foundation_InitCanonical008NoRecordRequiresAccept(t *testin
 	if err := c.CreateDB("aglog init 008 gate", "throwaway"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ApplySchema(SchemaDocs()); err != nil {
+	// A TRUE canonical-008 database (the 009 property is NOT projected in):
+	// this is the 008 accept-gate path, not an at-head no-op.
+	if err := c.ApplySchema(schemaAs008(t)); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range migrations {
@@ -655,11 +657,15 @@ func TestMigration008Foundation_InitCanonical008NoRecordRequiresAccept(t *testin
 	}
 }
 
-func TestMigration008Foundation_InitCanonical008WithRecordIsNoOp(t *testing.T) {
+func TestMigration008Foundation_InitAtHeadWithRecordsIsNoOp(t *testing.T) {
 	c := testClient(t)
 	if err := c.CreateDB("aglog init 008 recorded", "throwaway"); err != nil {
 		t.Fatal(err)
 	}
+	// At head with the whole registry recorded (the 009 review renamed this
+	// test: it builds SchemaDocs(), so it exercises the at-head no-op, not
+	// canonical 008 — the canonical-008-with-record init case is the 009
+	// gate's refusal, pinned in TestMigration009InitGate).
 	if err := c.ApplySchema(SchemaDocs()); err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +680,7 @@ func TestMigration008Foundation_InitCanonical008WithRecordIsNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := CmdInit(nil); err != nil {
-		t.Fatalf("init on canonical 008 with record must be an idempotent no-op: %v", err)
+		t.Fatalf("init at head with records must be an idempotent no-op: %v", err)
 	}
 	after, err := c.ListSchema()
 	if err != nil {
@@ -692,6 +698,9 @@ func TestMigration008Foundation_SeedRecordsGuard(t *testing.T) {
 	}
 	if _, found, _ := c.GetOne("MigrationRecord/008"); found {
 		t.Fatal("SeedMigrationRecords must not rubber-stamp MigrationRecord/008 on a populated database")
+	}
+	if _, found, _ := c.GetOne("MigrationRecord/009"); found {
+		t.Fatal("SeedMigrationRecords must not rubber-stamp MigrationRecord/009 on a populated database")
 	}
 	applied, err := AppliedMigrations(c)
 	if err != nil {
@@ -777,6 +786,9 @@ func TestMigration008Foundation_SeedRecordsRequireCanonical008(t *testing.T) {
 	}
 	if applied["008"] {
 		t.Fatal("SeedMigrationRecords must not seed MigrationRecord/008 on an empty canonical-007 database")
+	}
+	if applied["009"] {
+		t.Fatal("SeedMigrationRecords must not seed MigrationRecord/009 on an empty canonical-007 database")
 	}
 }
 

@@ -395,12 +395,13 @@ type GraphOptions struct {
 // Single data path for `aglog graph` and the Desktop API; the GraphJSON
 // contract is unchanged.
 //
-// Project-scoped artifact reachability is the one piece that cannot live in
-// the main query: a WOQL Path enumerates simple paths, which explodes on
-// dense/cyclic object graphs. FetchGraph first resolves the artifact closure
-// with a constant-round-trip probe (one Artifact-typed seed query + one
-// all-artifact-edges query, then a local BFS), then the main query filters
-// artifacts with a Member over those ids.
+// Project-scoped artifact and concept reachability are the two pieces that
+// cannot live in the main query: a WOQL Path enumerates simple paths, which
+// explodes on dense/cyclic object graphs. FetchGraph first resolves both
+// closures with constant-round-trip probes (one Artifact-typed seed query +
+// one all-artifact-edges query; one Concept-typed seed query + one
+// all-concept-parent-edges query, each then a local BFS), and the main
+// query filters artifacts and concepts with a Member over those ids.
 //
 // Project scope is also link-scoped: Session.repository and Activity.actors
 // targets (plus their identities) are part of the subgraph, and BuildGraph

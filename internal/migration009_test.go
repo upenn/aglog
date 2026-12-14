@@ -72,10 +72,12 @@ func TestMigration009Registered(t *testing.T) {
 	}
 }
 
-// schema009As008Local renders the canonical head schema back to its 008
-// shape: the Concept class doc without migration 009's parent property.
-// It is the realistic 008 starting point for migration-009 tests.
-func schema009As008Local(t *testing.T) []map[string]any {
+// schemaAs008 renders the canonical head schema AS OF migration 008: the
+// 009 property (Concept.parent) is removed — an explicit as-of-008
+// projection, so a later migration cannot silently leak into what the
+// 007/006 fixtures see (the 009 review's finding). It is the realistic
+// 008 starting point for migration-009 tests.
+func schemaAs008(t *testing.T) []map[string]any {
 	t.Helper()
 	var out []map[string]any
 	for _, d := range SchemaDocs() {
@@ -87,8 +89,17 @@ func schema009As008Local(t *testing.T) []map[string]any {
 	return out
 }
 
+// schemaAs009 renders the canonical head schema AS OF migration 009 — the
+// expected 009 post-state for dry-run/apply. When migration 010 lands, its
+// properties must be projected out here so 009's expectations do not drift
+// with head (the explicit-projection convention).
+func schemaAs009(t *testing.T) []map[string]any {
+	t.Helper()
+	return SchemaDocs()
+}
+
 func TestSchema009Historical008Shape(t *testing.T) {
-	docs := schema009As008Local(t)
+	docs := schemaAs008(t)
 	concept := findClass(t, docs, "Concept")
 	if _, ok := concept["parent"]; ok {
 		t.Fatal("the 008 historical shape must NOT carry Concept.parent")
@@ -106,7 +117,7 @@ func setupMigration009At008(t *testing.T, seed []map[string]any) *Client {
 	if err := c.CreateDB("aglog migration 009", "throwaway"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ApplySchema(schema009As008Local(t)); err != nil {
+	if err := c.ApplySchema(schemaAs008(t)); err != nil {
 		t.Fatal(err)
 	}
 	if len(seed) > 0 {
@@ -143,8 +154,8 @@ func TestMigration009DryRun(t *testing.T) {
 	if dry.SchemaOperations != 1 {
 		t.Fatalf("dry-run on a 008 DB must report exactly the Concept class doc: %d", dry.SchemaOperations)
 	}
-	if !schemaDocsEqual(dry.PostSchema, SchemaDocs()) {
-		t.Fatalf("dry-run post-schema != canonical:\n%s", canonicalDocs(dry.PostSchema))
+	if !schemaDocsEqual(dry.PostSchema, schemaAs009(t)) {
+		t.Fatalf("dry-run post-schema must equal the as-of-009 canonical schema:\n%s", canonicalDocs(dry.PostSchema))
 	}
 	// Dry-run writes nothing.
 	schemaAfter, err := c.ListSchema()
@@ -198,11 +209,14 @@ func TestMigration009ApplyAndIdempotency(t *testing.T) {
 		t.Fatalf("record id: %+v", rec)
 	}
 
-	// Idempotent re-run: no schema change, no second record, no error.
+	// Idempotent re-run: no schema change, no second record, no error, and
+	// NO new commit (M009-AC-4's "re-run lands no commit" — the 009 review
+	// found this AC unpinned).
 	before, err := c.ListSchema()
 	if err != nil {
 		t.Fatal(err)
 	}
+	beforeCommits := len(commitLog(t, c))
 	if err := migration009.Apply(c); err != nil {
 		t.Fatalf("re-apply must succeed: %v", err)
 	}
@@ -212,6 +226,42 @@ func TestMigration009ApplyAndIdempotency(t *testing.T) {
 	}
 	if !schemaDocsEqual(before, after) {
 		t.Fatal("re-apply changed the schema")
+	}
+	if got := len(commitLog(t, c)); got != beforeCommits {
+		t.Fatalf("re-apply must land no commit: %d -> %d", beforeCommits, got)
+	}
+
+	// Resume from the crash window between the PUT and the record: a
+	// canonical-009 database with no MigrationRecord/009. Apply must skip
+	// the PUT (state check), skip the read-back (no PUT happened), write
+	// exactly one commit (the record), and leave the schema untouched.
+	r := testClient(t)
+	if err := r.CreateDB("aglog migration 009 resume", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ApplySchema(schemaAs009(t)); err != nil {
+		t.Fatal(err)
+	}
+	rBefore, err := r.ListSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCommits := len(commitLog(t, r))
+	if err := migration009.Apply(r); err != nil {
+		t.Fatalf("resume from the unrecorded 009 state must succeed: %v", err)
+	}
+	if _, found, _ := r.GetOne("MigrationRecord/009"); !found {
+		t.Fatal("resume must write MigrationRecord/009")
+	}
+	rAfter, err := r.ListSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schemaDocsEqual(rBefore, rAfter) {
+		t.Fatal("resume must not change the canonical-009 schema")
+	}
+	if got := len(commitLog(t, r)) - rCommits; got != 1 {
+		t.Fatalf("resume must land exactly the record commit (no second PUT), got %d", got)
 	}
 }
 
@@ -491,6 +541,245 @@ func TestReviewOrphanConceptParentRule(t *testing.T) {
 	wantOrphans := []string{"Concept/child-b", "Concept/lonely"}
 	if !reflect.DeepEqual(orphans, wantOrphans) {
 		t.Fatalf("orphan rule v3: got %v want %v", orphans, wantOrphans)
+	}
+
+	// The pinned WOQL rule must agree with the in-memory producer — this is
+	// the pin that catches a Not→positive-triple regression in
+	// orphanConceptQuery (the in-memory check above cannot see it; the 009
+	// review verified the production query live but found no committed test
+	// that would).
+	c := testClient(t)
+	if err := c.CreateDB("aglog review 009 orphan", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplySchema(SchemaDocs()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Post([]map[string]any{
+		{"@type": "Concept", "@id": "Concept/umbrella", "label": "umbrella"},
+		{"@type": "Concept", "@id": "Concept/child-a", "label": "child a", "parent": "Concept/umbrella"},
+		{"@type": "Concept", "@id": "Concept/child-b", "label": "child b", "parent": "Concept/umbrella"},
+		{"@type": "Concept", "@id": "Concept/lonely", "label": "lonely"},
+		{"@type": "Actor", "@id": "Actor/a", "name": "a", "actor_type": "agent"},
+		{"@type": "Session", "@id": "Session/s1", "actor": "Actor/a", "started_at": "2026-12-10T09:00:00Z"},
+		{"@type": "Activity", "@id": "Activity/a1", "kind": "fix", "summary": "mentions child",
+			"at": "2026-12-10T10:00:00Z", "session": "Session/s1", "mentions": []any{"Concept/child-a"}},
+	}, "tester", "seed orphan corpus", false); err != nil {
+		t.Fatal(err)
+	}
+	res, err := BuildReviewFindings(c, time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC), 7, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range res.Findings {
+		if f.Kind == KindOrphanConcept {
+			got[f.Subject] = true
+		}
+	}
+	for _, id := range wantOrphans {
+		if !got[id] {
+			t.Fatalf("WOQL orphan rule: missing %s (got %v)", id, got)
+		}
+	}
+	if got["Concept/umbrella"] {
+		t.Fatal("WOQL orphan rule: umbrella has children — must not be an orphan")
+	}
+	if len(got) != len(wantOrphans) {
+		t.Fatalf("WOQL orphan rule: unexpected orphans %v", got)
+	}
+}
+
+// --- 009 review fix-forward: init/seed gates + read-back gate ----------------
+
+// TestMigration009SeedGating pins the rubber-stamp fix: a direct
+// SeedMigrationRecords on a canonical-008 schema writes 001-008 but NEVER
+// 009 (the 009 review's MAJOR: seeding certified a migration that never
+// ran, so `aglog migrate 009` then reported "already applied").
+func TestMigration009SeedGating(t *testing.T) {
+	c := testClient(t)
+	if err := c.CreateDB("aglog seed 009 gate", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplySchema(schemaAs008(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedMigrationRecords(c); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := AppliedMigrations(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"001", "002", "003", "004", "005", "006", "007", "008"} {
+		if !applied[id] {
+			t.Fatalf("seed must still write existing registry records: missing %s", id)
+		}
+	}
+	if applied["009"] {
+		t.Fatal("canonical-008 schema must not seed MigrationRecord/009")
+	}
+	// The migration is not blocked by the seed: apply works from this state.
+	if err := migration009.Apply(c); err != nil {
+		t.Fatalf("009 must remain applicable after seed: %v", err)
+	}
+
+	// A wrong-shaped Concept.parent (the fix-forward review's MAJOR): seed
+	// must not certify it either. Presence alone let `Optional Session`
+	// rubber-stamp 009 and block the real migration.
+	cWrong := testClient(t)
+	if err := cWrong.CreateDB("aglog seed 009 wrong shape", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	wrong := schemaAs008(t)
+	for _, d := range wrong {
+		if idOf(d) == "Concept" {
+			d["parent"] = map[string]any{"@type": "Optional", "@class": "Session"}
+		}
+	}
+	if err := cWrong.ApplySchema(wrong); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedMigrationRecords(cWrong); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := cWrong.GetOne("MigrationRecord/009"); found {
+		t.Fatal("wrong-shaped Concept.parent (Optional Session) must not seed MigrationRecord/009")
+	}
+
+	// At head, seed writes the whole registry (fresh-init parity).
+	c2 := testClient(t)
+	if err := c2.CreateDB("aglog seed 009 head", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.ApplySchema(schemaAs009(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedMigrationRecords(c2); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := c2.GetOne("MigrationRecord/009"); !found {
+		t.Fatal("seed at head must write MigrationRecord/009")
+	}
+}
+
+// TestMigration009InitGate pins the 009 review's BLOCKER fix: a normal
+// populated canonical-008 database must be REFUSED by init — no schema
+// apply, no record 009 — and `aglog migrate 009` is the path that completes
+// the upgrade. Before the gate, init's ApplySchema + seed pair rubber-
+// stamped 009 for a migration that never ran.
+func TestMigration009InitGate(t *testing.T) {
+	c := testClient(t)
+	if err := c.CreateDB("aglog init 009 gate", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplySchema(schemaAs008(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedMigrationRecords(c); err != nil { // gated: 001-008 only
+		t.Fatal(err)
+	}
+	if _, err := c.Post([]map[string]any{
+		{"@type": "Concept", "@id": "Concept/x", "label": "x"},
+	}, "tester", "populate 008", false); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGLOG_DB", c.cfg.DB)
+	before, err := c.ListSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = CmdInit(nil)
+	if err == nil || !strings.Contains(err.Error(), "aglog migrate 009") {
+		t.Fatalf("init on a populated canonical-008 DB must direct to migrate 009, got %v", err)
+	}
+	after, err := c.ListSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schemaDocsEqual(before, after) {
+		t.Fatal("refused init must not add the 009 schema")
+	}
+	if _, found, _ := c.GetOne("MigrationRecord/009"); found {
+		t.Fatal("refused init must not seed MigrationRecord/009")
+	}
+	// The documented path completes the upgrade from exactly this state.
+	if err := migration009.Apply(c); err != nil {
+		t.Fatalf("migrate 009 path: %v", err)
+	}
+	schema, err := c.ListSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schemaHas009(schema) {
+		t.Fatal("migrate 009 must land Concept.parent")
+	}
+	if _, found, _ := c.GetOne("MigrationRecord/009"); !found {
+		t.Fatal("migrate 009 must write MigrationRecord/009")
+	}
+}
+
+// TestMigration009SchemaHas009Shape pins the exact-canonical-shape rule
+// (the fix-forward review's MAJOR): the head-state predicate must reject a
+// wrong-shaped Concept.parent, not just a missing one.
+func TestMigration009SchemaHas009Shape(t *testing.T) {
+	if !schemaHas009(schemaAs009(t)) {
+		t.Fatal("canonical 009 must satisfy schemaHas009")
+	}
+	if schemaHas009(schemaAs008(t)) {
+		t.Fatal("the 008 projection must not satisfy schemaHas009")
+	}
+	wrongClass := schemaAs008(t)
+	for _, d := range wrongClass {
+		if idOf(d) == "Concept" {
+			d["parent"] = map[string]any{"@type": "Optional", "@class": "Session"}
+		}
+	}
+	if schemaHas009(wrongClass) {
+		t.Fatal("Optional Session must not satisfy schemaHas009")
+	}
+	wrongCard := schemaAs008(t)
+	for _, d := range wrongCard {
+		if idOf(d) == "Concept" {
+			d["parent"] = map[string]any{"@type": "Set", "@class": "Concept"}
+		}
+	}
+	if schemaHas009(wrongCard) {
+		t.Fatal("Set of Concept must not satisfy schemaHas009")
+	}
+}
+
+// TestMigration009SchemaLandedGate pins the read-back gate's negative
+// branch: a canonical-008 schema does NOT satisfy it, so a
+// 2xx-but-not-landed PUT can never write the record.
+func TestMigration009SchemaLandedGate(t *testing.T) {
+	c := testClient(t)
+	if err := c.CreateDB("aglog 009 landed gate", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplySchema(schemaAs008(t)); err != nil {
+		t.Fatal(err)
+	}
+	landed, err := migration009SchemaLanded(c, migration009ConceptClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if landed {
+		t.Fatal("canonical-008 schema must not pass the 009 read-back gate")
+	}
+	c2 := testClient(t)
+	if err := c2.CreateDB("aglog 009 landed gate head", "throwaway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.ApplySchema(schemaAs009(t)); err != nil {
+		t.Fatal(err)
+	}
+	landed, err = migration009SchemaLanded(c2, migration009ConceptClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !landed {
+		t.Fatal("canonical-009 schema must pass the 009 read-back gate")
 	}
 }
 

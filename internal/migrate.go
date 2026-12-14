@@ -1163,29 +1163,45 @@ func writeMigrationRecord(c *Client, id, description string) error {
 // Both conditions are required (defense in depth): instance-document
 // emptiness alone would let a direct caller on an empty canonical-007
 // database seed 008 for a schema that was never applied. Fresh init still
-// seeds the complete registry because it applies canonical 008 before
-// calling SeedMigrationRecords (zero instance docs + schemaHas008).
+// seeds the complete registry because it applies canonical head before
+// calling SeedMigrationRecords (zero instance docs + schema state).
+//
+// Migration 009 is gated on the actual canonical-009 schema state
+// (schemaHas009): seeding it on a pre-009 schema would make `aglog migrate
+// 009` report "already applied" for a migration that never ran — the same
+// rubber-stamp class as 008, found by the 009 review.
 func SeedMigrationRecords(c *Client) error {
 	_, has008, err := c.GetOne("MigrationRecord/008")
 	if err != nil {
 		return err
 	}
 	seed008 := has008
+	var schema []map[string]any
 	if !has008 {
 		docs, err := c.ListAllDocs()
 		if err != nil {
 			return err
 		}
 		if len(docs) == 0 {
-			schema, err := c.ListSchema()
+			schema, err = c.ListSchema()
 			if err != nil {
 				return err
 			}
 			seed008 = schemaHas008(schema)
 		}
 	}
+	if schema == nil {
+		schema, err = c.ListSchema()
+		if err != nil {
+			return err
+		}
+	}
+	seed009 := schemaHas009(schema)
 	for _, m := range migrations {
 		if m.ID == "008" && !seed008 {
+			continue
+		}
+		if m.ID == "009" && !seed009 {
 			continue
 		}
 		if err := writeMigrationRecord(c, m.ID, m.Description); err != nil {

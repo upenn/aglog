@@ -1007,8 +1007,8 @@ func TestMCPToolSchemasMigration007(t *testing.T) {
 			t.Errorf("aglog_link description must mention %q: %q", want, linkDesc)
 		}
 	}
-	if !strings.Contains(linkDesc, "17 link.rel") || !strings.Contains(linkDesc, "link-derived") {
-		t.Errorf("aglog_link description must explain the 17-rel graph vocabulary and link-derived visibility: %q", linkDesc)
+	if !strings.Contains(linkDesc, "21 link.rel") || !strings.Contains(linkDesc, "link-derived") {
+		t.Errorf("aglog_link description must explain the 21-rel graph vocabulary and link-derived visibility: %q", linkDesc)
 	}
 	// Ordinal regression gate: references is the 17th graph rel;
 	// operated_by is the 16th and structural (not curatable). The old

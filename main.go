@@ -49,9 +49,10 @@ Usage:
   aglog know "statement" [--about a,b] [--detail F|-] [--supersedes id] [--in id]
                      [--references id,...] [--at RFC3339]
   aglog link <subject-id> <predicate> <object-id>
-                                                  add one edge (parent =
-                                                  Concept→Concept hierarchy,
-                                                  single-valued, migration 009)
+                                                  add one edge (parent is the
+                                                  single-valued hierarchy rel:
+                                                  Session→Session delegation
+                                                  and Concept→Concept, 009)
   aglog project merge --from <slug> --into <slug> [--dry-run]
                                                  absorb one project into another:
                                                  re-home sessions + co_mention,

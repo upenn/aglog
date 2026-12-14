@@ -7,9 +7,12 @@ import (
 )
 
 // schema008As007Local renders the canonical head schema back to its 007 shape:
-// migration 008's four classes and Actor.instance_of are removed. It is the
-// realistic 007 starting/ending point for migration-007 tests now that head
-// carries 008.
+// migration 008's four classes and Actor.instance_of are removed, and
+// migration 009's Concept.parent is removed too — the projections must stay
+// as-of-007 (explicit removal is the convention; otherwise a later migration
+// silently changes what the older migrations "see", exactly the leak the
+// 009 review found). It is the realistic 007 starting/ending point for
+// migration-007 tests now that head carries 009.
 func schema008As007Local(t *testing.T) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -19,6 +22,8 @@ func schema008As007Local(t *testing.T) []map[string]any {
 			continue
 		case "Actor":
 			delete(d, "instance_of")
+		case "Concept":
+			delete(d, "parent")
 		}
 		out = append(out, d)
 	}

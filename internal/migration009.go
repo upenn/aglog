@@ -48,6 +48,43 @@ func migration009ConceptClass() map[string]any {
 	panic("SchemaDocs: Concept class missing") // canonical schema invariant
 }
 
+// schemaHas009 reports whether the schema carries migration 009's complete
+// canonical effect — Concept.parent as Optional Concept (the schemaHas008
+// discipline: exact type and cardinality, not mere property presence). A
+// wrong-shaped parent (Optional Session, a Set of Concept, a required
+// Concept) is NOT 009's effect: seeding a record on it, or init treating
+// it as head, would certify a schema the migration never produced and
+// block the real apply (the fix-forward review's MAJOR).
+func schemaHas009(schema []map[string]any) bool {
+	concept := schemaClass(schema, "Concept")
+	if concept == nil {
+		return false
+	}
+	got, ok := concept["parent"]
+	if !ok {
+		return false
+	}
+	want := map[string]any{"@type": "Optional", "@class": "Concept"}
+	return schemaValueEqual(got, want)
+}
+
+// migration009SchemaLanded re-reads the stored schema and reports whether
+// the Concept class matches the canonical as-of-009 doc — the read-back
+// gate's decision half, extracted so its negative branch is unit-testable
+// without fault-injecting a 2xx-but-not-landed PUT.
+func migration009SchemaLanded(c *Client, want map[string]any) (bool, error) {
+	after, err := c.ListSchema()
+	if err != nil {
+		return false, err
+	}
+	for _, d := range after {
+		if idOf(d) == "Concept" && canonicalDoc(d) == canonicalDoc(want) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // migration009DryRun simulates the class-doc PUT client-side (the engine
 // cannot: a class-doc PUT is not a native migration op) — the
 // migration-003 dry-run shape. The post-migration schema is the current
@@ -105,15 +142,9 @@ func applyMigration009(c *Client) error {
 		// call returning — a 2xx-but-not-landed PUT must not leave a
 		// permanently lying record (migrateApply refuses re-runs once
 		// a record exists). The 003/007 precedent.
-		after, err := c.ListSchema()
+		landed, err := migration009SchemaLanded(c, want)
 		if err != nil {
 			return err
-		}
-		landed := false
-		for _, d := range after {
-			if idOf(d) == "Concept" && canonicalDoc(d) == canonicalDoc(want) {
-				landed = true
-			}
 		}
 		if !landed {
 			return fmt.Errorf("migration 009: Concept.parent not present after the schema PUT — record not written; re-run aglog migrate 009 to resume")
