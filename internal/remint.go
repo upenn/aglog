@@ -251,7 +251,7 @@ func RemintActor(c *Client, in RemintInput) (RemintResult, error) {
 	if err != nil {
 		return res, err
 	}
-	stateChange, err := remintStateChange(c, plan, sourceFound, st.Actor)
+	stateChange, err := remintStateChange(c, plan, sourceFound, repair, st.Actor)
 	if err != nil {
 		return res, err
 	}
@@ -369,7 +369,14 @@ func RemintActor(c *Client, in RemintInput) (RemintResult, error) {
 		if err != nil {
 			return res, err
 		}
-		if sourceFound && inserts == 0 {
+		// WoqlUpdateCounted reports inserts only. A repair can legitimately
+		// be delete-only (a reference-less source) or duplicate-only (the
+		// target already carries the re-keyed identity entries), so the
+		// inserts count is not a no-op signal there. The repair guards
+		// already require both endpoints to exist when the transaction
+		// lands; a fresh re-mint still creates the target, so an insert
+		// count of zero means a concurrent change.
+		if sourceFound && !repair && inserts == 0 {
 			return res, fmt.Errorf(
 				"actor remint made no graph changes; %s or %s changed concurrently",
 				plan.from, plan.to)
@@ -450,13 +457,25 @@ func remintDeleteSubject(id, varPrefix string) map[string]any {
 // remintStateChange applies the state-file recognition rules. The caller
 // has already established whether the source exists in the graph this
 // call is operating on.
-func remintStateChange(c *Client, plan remintIDPlan, sourceFound bool, stateActor string) (bool, error) {
+func remintStateChange(c *Client, plan remintIDPlan, sourceFound, repair bool, stateActor string) (bool, error) {
 	if stateActor == "" {
 		return false, nil
 	}
 	if sourceFound {
 		resolved, err := findActor(c, stateActor)
 		if err != nil {
+			if repair && errors.Is(err, errAmbiguousActor) {
+				shared, sharedErr := actorHandleSharedBy(c, stateActor, plan.from, plan.to)
+				if sharedErr != nil {
+					return false, sharedErr
+				}
+				if shared {
+					// The repair deletes the source; a handle carried
+					// only by source and target then resolves to the
+					// surviving target, so the state file stays valid.
+					return false, nil
+				}
+			}
 			return false, err
 		}
 		return resolved == plan.from, nil
@@ -472,6 +491,42 @@ func remintStateChange(c *Client, plan remintIDPlan, sourceFound bool, stateActo
 		return false, err
 	}
 	return resolved == plan.to, nil
+}
+
+// actorHandleSharedBy reports whether handle is carried by exactly the
+// from and to actors (and no third actor). Repair mode uses it to
+// recognize the one safe ambiguity: after the source is deleted, the
+// shared handle resolves to the surviving target.
+func actorHandleSharedBy(c *Client, handle, from, to string) (bool, error) {
+	if handle == "" || strings.HasPrefix(handle, "Actor/") || strings.Contains(handle, "/") {
+		return false, nil
+	}
+	slug := Slugify(handle)
+	if slug == "" {
+		return false, nil
+	}
+	entries, err := c.IdentityEntries()
+	if err != nil {
+		return false, err
+	}
+	byID := make(map[string]IdentityEntry, len(entries))
+	for _, e := range entries {
+		byID[e.ID()] = e
+	}
+	actors, err := c.Actors()
+	if err != nil {
+		return false, err
+	}
+	matches := make(map[string]bool, 2)
+	for _, a := range actors {
+		for _, ref := range a.Identities() {
+			if e, ok := byID[ref]; ok && Slugify(e.Handle()) == slug {
+				matches[a.ID()] = true
+				break
+			}
+		}
+	}
+	return len(matches) == 2 && matches[from] && matches[to], nil
 }
 
 // --- CLI -----------------------------------------------------------------------

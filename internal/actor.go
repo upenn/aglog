@@ -33,6 +33,11 @@ import (
 	"strings"
 )
 
+// errAmbiguousActor marks a handle carried by two or more distinct
+// actors. It is a safe pre-write refusal; callers may use errors.Is to
+// recognize it (repair mode resolves the one safe source/target case).
+var errAmbiguousActor = errors.New("ambiguous actor handle")
+
 // --- resolution (the write path's actor surface) ------------------------------
 
 // findActor resolves a declared actor name onto the existing actor node —
@@ -150,7 +155,8 @@ func actorByHandleSlug(c *Client, slug string) (string, error) {
 		return matches[0], nil
 	default:
 		sort.Strings(matches)
-		return "", fmt.Errorf("actor handle %q is ambiguous — it belongs to %s (declare the Actor/<id> or owner/agent form)",
+		return "", sentinelErrorf(errAmbiguousActor,
+			"actor handle %q is ambiguous — it belongs to %s (declare the Actor/<id> or owner/agent form)",
 			slug, strings.Join(matches, ", "))
 	}
 }
