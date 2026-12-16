@@ -1,6 +1,6 @@
 # aglog agent integration — decision record (supersedes the typed-Hermes-plugin draft)
 
-**Status:** DECIDED by the user (2026-11-30): **MCP is the vehicle** for agent querying and knowledge recording. The earlier typed-Hermes-plugin design below is superseded — MCP gives the same typed, discoverable tools to ANY MCP-capable harness with less glue, and Hermes already speaks MCP.
+**Status:** DECIDED by the user (2026-11-30) and **implemented**: **MCP is the vehicle** for agent querying and knowledge recording. The earlier typed-Hermes-plugin design below is superseded — MCP gives the same typed, discoverable tools to ANY MCP-capable harness with less glue, and Hermes already speaks MCP.
 
 ## Decision
 
@@ -10,9 +10,11 @@
 4. Hermes registration: install as an MCP server (command `aglog mcp`) via the harness's MCP support; verify tools appear + a live query round-trip.
 5. Task 19's skill stays (education layer, and for harnesses without MCP); the CLI stays for humans and cron. Three thin transports over one domain core: **CLI / HTTP / MCP**.
 
-## Where the work lives now
+## Implementation status
 
-The implementation task is **Task 19b in the plan** (`2026-11-30_104919-agent-activity-graph.md`), sequenced after Task 19 and after the Phase 4b storage/query modernization (12.1-rc3 + WOQL fetches + atomic mutations) approved in the same discussion. Do not execute until the user green-lights coding.
+`aglog mcp` is implemented in `internal/mcp.go` as a stdio MCP server. It registers `aglog_query`, `aglog_log`, `aglog_know`, `aglog_session`, `aglog_usage`, `aglog_actor_remint`, `aglog_artifact`, and `aglog_link`. The tools remain thin transport wrappers over the existing domain core, preserving the **CLI / HTTP / MCP** layering.
+
+Harnesses register the server with the command `aglog mcp`; harness-side registration is separate from the server implementation. Task 19's skill remains the education layer for harnesses without MCP, and the CLI remains the interface for humans and cron.
 
 ---
 

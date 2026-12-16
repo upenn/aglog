@@ -1,28 +1,27 @@
 # aglog backend roadmap
 
-> Extracted 2026-12-09 from the master plan (`.hermes/plans/2026-11-30_104919-agent-activity-graph.md`) and the project worklog; refreshed the same evening after the migration-008 PR merged, per an independent review. History stays in the worklog; this file tracks forward work only.
-> **State as-of 2026-12-09 ~22:00 EST:** upstream `upenn/aglog` main carries the rebase-merged 7-commit migration-008 chain (spec → foundation → graph → runtime writes → re-mint → MCP parity → fixtures/acceptance, M008-AC-1..7, every track independently review-gated PASSED). Local and fork main are upstream plus one docs commit. The live dogfood DB has migrations 001–007 applied; 008 is pending. Historical SHAs from before the 2026-12-09 commit-trailer sweep are stale — resolve via the maps in `aglog-artifacts/` (upstream + apple sweep maps, 008 branch replay map).
+> Refreshed 2026-12-16 from the master plan and project worklog. History stays in the worklog; this file tracks forward work only.
+> **State as of 2026-12-16:** upstream `upenn/aglog` main (`4ed23ba`) contains migrations 008 and 009, the 009 fix-forward, the actor-identity follow-ups (PR #9), the docs adoptions (PR #10), and the unix-domain socket listener (PR #11), all merged. The live dogfood DB has migrations 001–009 applied.
 
 Scope: the Go CLI (`aglog`), `aglog serve` Desktop API, `aglog mcp` stdio server, schema + migrations, spec + fixtures, and TerminusDB operations.
 
 Status markers: **[in flight]** being implemented · **[next]** ready when prerequisites land · **[queued]** scoped, unscheduled · **[future]** user-directed, deliberately unscheduled · **[standing]** process rule, not a task.
 
-## Now — live migration 008 apply [next, user-gated]
+## Now
 
-Code-side 008 is fully landed and merged. The remaining work is the live rollout per `docs/operations.md` §6.4, every step gated on explicit user go:
-
-daemon rebuild + install from merged main first (the installed binary predates the merge; the dry-run and rehearsal need the 008 binary) → cold snapshot → `aglog migrate 008 --dry-run` → clone rehearsal → explicit user approval → live apply → post-snapshot as the new baseline → wire verification. Separately — not gated on the live apply — aglog-apple re-vendors the contract (tracked in the apple roadmap).
+- **aglog serve operationalization** [in flight] — the unix-domain socket listener merged in PR #11. Token sources `--token-file` and `AGLOG_TOKEN` are implemented on local branch `serve-token-sources`, which has not yet been pushed.
+- **Migration-framework StateCheck design** [next] — the design is written and unblocked by the migration 009 merge.
 
 ## Next
 
-- **Spec §6/§7 client-contamination split** — unblocked by the 008 merge: `spec/desktop-app.md` §6/§6.1–§6.5 (including the M1–M4 client milestones and the macOS code standards) and §7 (future platform conformance) describe client behavior, not backend contract; extract them to the client side so the backend spec is contract-only.
+- **Spec §6/§7 client-contamination split** [next] — `spec/desktop-app.md` §6/§6.1–§6.5 (including the M1–M4 client milestones and the macOS code standards) and §7 (future platform conformance) describe client behavior, not backend contract; extract them to the client side so the backend spec is contract-only.
 
 ## Queued
 
 - TerminusDB 12.1 GA watch — currently pinned `v12.1.0-rc5` (includes the handoff-poller fix `6ab1bf4b65`); rehearse any image bump per `docs/operations.md` §6.4.
 - Release cut — tag, GitHub release binaries (README Install is "COMING SOON"), `hermes skills publish` for aglog-skills, MCP registration docs.
 - Cron-registration-docs extraction into aglog-skills (queued content task from the conflation cleanup; distinct from the MCP registration docs in the release cut).
-- Supersession banners for the stale workspace plan docs once the roadmaps land: the master plan and the frozen desktop-spec plan doc it still cites as normative.
+- Supersession banners for stale workspace plan docs: the master plan and the frozen desktop-spec plan doc it still cites as normative.
 - LaunchAgent pair — `aglog serve` KeepAlive + podman-machine at login; reboots currently self-heal nothing (serve is session-scoped).
 - Soak-period cleanup once the user retires the trailer-sweep backups: upstream `backup/pre-trailer-sweep`, fork `rewrite/trailer-sweep`, local tag `pre-trailer-sweep-20261209` (backend), local branches `backup/008-pre-replay` (backend) and `backup/main-pre-sweep` (aglog-apple), `refs/original` filter-branch leftovers (backend's `feat/migration-008-spec-v3`, apple's `main`), the kept-until-soak 008 worktree + branch pair, and the stray pre-sweep worktrees (the agent-scratch fix-forward, ts, perf, review-007, and testenv clones, plus the /private/tmp/aglog-feat checkout).
 
