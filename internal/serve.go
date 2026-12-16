@@ -395,18 +395,20 @@ func BuildMux(c *Client, token string) *http.ServeMux {
 	return mux
 }
 
-// unixListener removes its socket file on Close so a clean stop never
-// leaves a stale socket behind. A killed process still leaves one; the
+// unixListener wraps a unix-domain listener. Close must not remove the
+// socket path itself: net.UnixListener already unlinks it on the first
+// Close, and http.Server can close a listener twice (Serve's defer plus an
+// explicit Close). The second Close returns net.ErrClosed without touching
+// the filesystem, so a socket rebound at the same path by another server
+// survives. Removing the path here would unlink that other server's
+// socket. A killed process still leaves a stale socket behind; the
 // startup path in listenUnix handles that case.
 type unixListener struct {
 	net.Listener
-	path string
 }
 
 func (l *unixListener) Close() error {
-	err := l.Listener.Close()
-	_ = os.Remove(l.path)
-	return err
+	return l.Listener.Close()
 }
 
 // listenUnix creates a per-user unix-domain listener at path: the socket
@@ -456,7 +458,7 @@ func listenUnix(path string) (net.Listener, error) {
 		ln.Close()
 		return nil, err
 	}
-	return &unixListener{Listener: ln, path: path}, nil
+	return &unixListener{Listener: ln}, nil
 }
 
 // serveListener picks the configured transport: a unix-domain socket when
@@ -506,8 +508,8 @@ func CmdServe(args []string) error {
 	// Explicit timeouts: a desktop-local CLI server, but still not willing
 	// to let a stuck peer hold a connection open forever. No
 	// graceful-shutdown signal handling — serve is a foreground tool; Ctrl-C
-	// is the shutdown. (unixListener removes its socket on a clean Close;
-	// a killed process's stale socket is replaced at the next start.)
+	// is the shutdown. (The unix listener unlinks its socket on a clean
+	// Close; a killed process's stale socket is replaced at the next start.)
 	srv := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,

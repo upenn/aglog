@@ -1492,6 +1492,34 @@ func TestListenUnixServesAndCleansUp(t *testing.T) {
 	}
 }
 
+func TestUnixListenerCloseLeavesReusedPath(t *testing.T) {
+	path := filepath.Join(shortSocketDir(t), "aglog.sock")
+	a, err := listenUnix(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket file must be removed on first close, stat err = %v", err)
+	}
+	b, err := listenUnix(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	// http.Server can close a listener twice (Serve's defer plus an
+	// explicit Close). The second close must not unlink b's socket.
+	_ = a.Close()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("second close of a must not remove b's socket: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListenUnixReplacesStaleSocket(t *testing.T) {
 	path := filepath.Join(shortSocketDir(t), "aglog.sock")
 	stale, err := net.Listen("unix", path)
