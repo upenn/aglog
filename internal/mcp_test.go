@@ -198,7 +198,7 @@ func TestMCPToolsListed(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	want := []string{"aglog_actor_remint", "aglog_artifact", "aglog_know", "aglog_link", "aglog_log", "aglog_query", "aglog_session", "aglog_usage"}
+	want := []string{"aglog_actor_remint", "aglog_artifact", "aglog_harness_rm", "aglog_know", "aglog_link", "aglog_log", "aglog_query", "aglog_session", "aglog_usage"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
@@ -728,8 +728,8 @@ func TestMCPStdioSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 8 {
-		t.Fatalf("stdio tool list = %d tools, want 8", len(listRes.Tools))
+	if len(listRes.Tools) != 9 {
+		t.Fatalf("stdio tool list = %d tools, want 9", len(listRes.Tools))
 	}
 
 	res := mcpCall(t, cs, "aglog_session", map[string]any{
@@ -1776,6 +1776,66 @@ func TestMCPUsageCLIMCPStoredDocumentEquality(t *testing.T) {
 	delete(mcpDoc, "@id")
 	if !reflect.DeepEqual(cliDoc, mcpDoc) {
 		t.Fatalf("CLI and MCP must store identical usage documents:\ncli %v\nmcp %v", cliDoc, mcpDoc)
+	}
+}
+
+// TestMCPHarnessRmSchema is the schema-dump gate for aglog_harness_rm:
+// id/dry_run are declared, id is required, the schema stays
+// additionalProperties:false, and the description states the orphan guard
+// and atomic delete.
+func TestMCPHarnessRmSchema(t *testing.T) {
+	cs := newMCPSession(t)
+	schema, desc := mcpToolSchema(t, cs, "aglog_harness_rm")
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("aglog_harness_rm top-level schema must keep additionalProperties:false, got %v", schema["additionalProperties"])
+	}
+	props := mcpSchemaProps(t, schema)
+	for _, p := range []string{"id", "dry_run"} {
+		if _, ok := props[p]; !ok {
+			t.Errorf("aglog_harness_rm schema missing %q: %v", p, props)
+		}
+	}
+	required := mcpSchemaRequired(t, schema)
+	sort.Strings(required)
+	if strings.Join(required, ",") != "id" {
+		t.Errorf("aglog_harness_rm required = %v, want [id]", required)
+	}
+	for _, want := range []string{"orphaned", "Actor.instance_of", "atomic", "dry_run"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("aglog_harness_rm description must mention %q: %q", want, desc)
+		}
+	}
+}
+
+func TestMCPHarnessRmTool(t *testing.T) {
+	setupCmdDB(t)
+	c := NewClient(LoadConfig())
+	seedHarness(t, c, "AgentHarness/hermes-desktop", "hermes-desktop")
+	cs := newMCPSession(t)
+
+	res := mcpCall(t, cs, "aglog_harness_rm", map[string]any{
+		"id": "AgentHarness/hermes-desktop", "dry_run": true,
+	})
+	var out HarnessRemoveResult
+	mcpDecode(t, res, &out)
+	if !out.DryRun || out.Deleted || out.Name != "hermes-desktop" {
+		t.Fatalf("dry-run structured output = %+v", out)
+	}
+	if _, found, err := c.GetOne("AgentHarness/hermes-desktop"); err != nil || !found {
+		t.Fatalf("dry run must not delete: found=%v err=%v", found, err)
+	}
+
+	res = mcpCall(t, cs, "aglog_harness_rm", map[string]any{
+		"id": "AgentHarness/hermes-desktop",
+	})
+	mcpDecode(t, res, &out)
+	if !out.Deleted || out.DryRun {
+		t.Fatalf("delete structured output = %+v", out)
+	}
+	if _, found, err := c.GetOne("AgentHarness/hermes-desktop"); err != nil {
+		t.Fatal(err)
+	} else if found {
+		t.Fatal("harness still present after MCP delete")
 	}
 }
 

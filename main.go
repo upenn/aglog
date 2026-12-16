@@ -89,6 +89,11 @@ Usage:
                                                  external references and old
                                                  commit-pinned reads retain the
                                                  old id (MCP tool: aglog_actor_remint)
+  aglog harness rm <AgentHarness/name> [--dry-run]
+                                                 delete an orphaned AgentHarness
+                                                 (refuses if any Actor.instance_of
+                                                 references it; MCP tool:
+                                                 aglog_harness_rm)
   aglog backfill-comentions [--dry-run]           re-derive Project↔Project co_mention edges
                                                  from historical mentions (idempotent)
   aglog context "query" [--count N]
@@ -102,7 +107,8 @@ Usage:
                                                  aglog_query, aglog_log,
                                                  aglog_know, aglog_artifact,
                                                  aglog_link, aglog_session,
-                                                 aglog_usage, aglog_actor_remint)
+                                                 aglog_usage, aglog_actor_remint,
+                                                 aglog_harness_rm)
 
 Explicit timestamps (--at RFC3339, UTC-normalized to whole seconds):
   log stamps the Activity and any artifacts it creates; know stamps the
@@ -159,6 +165,8 @@ func main() {
 		err = internal.CmdProject(os.Args[2:])
 	case "actor":
 		err = internal.CmdActor(os.Args[2:])
+	case "harness":
+		err = internal.CmdHarness(os.Args[2:])
 	case "backfill-comentions":
 		err = internal.CmdBackfillComentions(os.Args[2:])
 	case "context":

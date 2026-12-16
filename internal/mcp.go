@@ -598,6 +598,26 @@ func mcpActorRemintTool(_ context.Context, _ *mcp.CallToolRequest, in mcpRemintI
 	return nil, res, nil
 }
 
+// --- aglog_harness_rm -------------------------------------------------------
+
+// mcpHarnessRmIn mirrors the domain HarnessRemoveResult input:
+// id/dry_run. dry_run is optional and defaults false.
+type mcpHarnessRmIn struct {
+	ID     string `json:"id" jsonschema:"AgentHarness id to delete (AgentHarness/<slug>, required)"`
+	DryRun bool   `json:"dry_run,omitempty" jsonschema:"validate and report the removal without writing"`
+}
+
+// mcpHarnessRmTool is the MCP twin of `aglog harness rm`: the same
+// RemoveAgentHarness domain call, so the orphan guard and the atomic
+// delete are identical to the CLI.
+func mcpHarnessRmTool(_ context.Context, _ *mcp.CallToolRequest, in mcpHarnessRmIn) (*mcp.CallToolResult, HarnessRemoveResult, error) {
+	res, err := RemoveAgentHarness(NewClient(LoadConfig()), in.ID, in.DryRun)
+	if err != nil {
+		return nil, HarnessRemoveResult{}, err
+	}
+	return nil, res, nil
+}
+
 // --- aglog_link -------------------------------------------------------------
 
 type mcpLinkIn struct {
@@ -789,7 +809,7 @@ var (
 	})
 )
 
-// NewMCPServer builds the aglog MCP server: eight typed tools over the
+// NewMCPServer builds the aglog MCP server: nine typed tools over the
 // domain core. JSON schemas are generated from the input structs (the
 // SDK's AddTool inference); the vocabularies surface as real enums.
 // Migration-007 semantics are first-class: aglog_artifact upserts the
@@ -834,7 +854,12 @@ func NewMCPServer() *mcp.Server {
 		Name:        "aglog_actor_remint",
 		Description: "Explicitly re-mint a legacy unqualified agent actor to its owner-qualified id (migration 008), the MCP twin of `aglog actor remint`. from must be exactly Actor/<slug>; to must be Actor/<owner-slug>/<agent-slug> with the SAME agent slug; the owner must already exist as a human actor (tenancy is never implicitly minted). One atomic transaction preserves the actor's type/name/description/identities/instance_of, re-keys identity entries to the target (old entry documents deleted), rewrites Session.actor, Activity.actors and Actor.operated_by (owned agents re-home to the human owner, never to the non-human target), deletes the old id and repairs .aglog-session.json. A target that already exists while the source exists is a collision and is refused — never merged or overwritten — EXCEPT the rebirth repair: when the existing target is the same-slug non-human actor of the same type under the owner implied by --to (e.g. a stale process re-created the bare legacy id after the re-mint), the same call repairs it — re-points sessions/activities/children and deletes the reborn source while the target keeps its own identity (repair:true in the result; an empty operated_by is filled). Re-running the same from/to after the source is gone is the idempotent no-op that also repairs bare and handle-valued state entries. dry_run validates and reports the same plan with zero writes. External references and old commit-pinned reads keep the old id and require operator updates.",
 		InputSchema: mcpRemintInSchema,
-	}, mcpActorRemintTool)
+	},
+		mcpActorRemintTool)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "aglog_harness_rm",
+		Description: "Delete an orphaned AgentHarness node, the MCP twin of `aglog harness rm`. id must be exactly AgentHarness/<slug>; the delete refuses when any Actor.instance_of still references the harness (the error names the referencing actors) and is one atomic WOQL mutation. dry_run validates and reports the same result with zero writes. This is a narrow cleanup for stale harness nodes left by re-mints/rebirths, not a general document delete: non-harness ids, malformed ids and referenced harnesses are all refused.",
+	}, mcpHarnessRmTool)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "aglog_session",
 		Description: "Start or end a work session in this directory. start names the primary actor (actor, actor_type: agent|human|automation, default agent) — name an agent with its owner-qualified form (owner/agent or the exact Actor/<owner-slug>/<agent-slug> id); a bare agent name whose legacy id was re-minted is refused by the bare-agent guard with the qualified form named, and humans stay bare — and binds the session to .aglog-session.json exactly as the CLI; end stamps ended_at and refuses further log/know until a new start. start also carries the migration-008 telemetry: model and provider maintain the LEGACY Session.model/Session.provider strings; provider with model upserts the shared Provider/Model nodes and (with reasoning_level) creates exactly one session-level ModelUsage at started_at — reasoning_level requires both model and provider, and provider_endpoint/provider_kind are provider metadata. harness names the AgentHarness for a non-human actor (sets/updates Actor.instance_of; derived from the actor slug when omitted for an agent/automation without one). Record additional per-use model telemetry with aglog_usage — it never touches the legacy strings. Sessions bind actor/project only — migration-007 Artifacts are not session-scoped; their project visibility is link-derived through Activity/Knowledge references/produced and aglog_link.",

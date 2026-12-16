@@ -841,3 +841,12 @@ edge). The LIVE run follows §6.4's pre-migration discipline end to end:
 If the live run missed `AGLOG_ADOPT_OWNER`, the repair is exactly
 `aglog actor adopt --owner <human>` — the same state-checked step, no
 re-migration.
+
+### 10.4 Orphaned AgentHarness nodes
+
+`aglog harness rm <AgentHarness/name> [--dry-run]` (MCP:
+`aglog_harness_rm`) deletes an AgentHarness only when no
+`Actor.instance_of` references it, in one atomic WOQL transaction; a
+referenced harness refuses and names its referrers. Use it for stale
+harness nodes left by re-mints/rebirths (a harness whose actor now points
+at a different harness), not as a general document delete.
