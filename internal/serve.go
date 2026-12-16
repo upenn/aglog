@@ -482,21 +482,54 @@ func serveListener(port int, portSet bool, unixSocket string) (net.Listener, str
 	return ln, "http://" + addr, nil
 }
 
+// resolveServeToken picks the bearer-token source: --token-file, then an
+// explicitly-set --token, then AGLOG_TOKEN. An explicit flag overrides
+// the environment; --token and --token-file are mutually exclusive. The
+// file holds the raw token only; a trailing newline is stripped.
+func resolveServeToken(token string, tokenSet bool, tokenFile string) (string, error) {
+	if tokenFile != "" {
+		if tokenSet {
+			return "", errors.New("--token and --token-file are mutually exclusive")
+		}
+		b, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("read token file: %w", err)
+		}
+		tok := strings.TrimRight(string(b), "\r\n")
+		if tok == "" {
+			return "", fmt.Errorf("token file %s is empty", tokenFile)
+		}
+		return tok, nil
+	}
+	if tokenSet {
+		return token, nil
+	}
+	return os.Getenv("AGLOG_TOKEN"), nil
+}
+
 // CmdServe runs the Desktop API server on loopback TCP or a unix socket.
 func CmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	port := fs.Int("port", 8787, "listen port")
-	token := fs.String("token", "", "require Authorization: Bearer TOKEN")
+	token := fs.String("token", "", "require Authorization: Bearer TOKEN (or AGLOG_TOKEN)")
+	tokenFile := fs.String("token-file", "", "read the bearer token from PATH (raw; trailing newline stripped)")
 	unixSocket := fs.String("unix-socket", "", "listen on unix domain socket PATH instead of loopback TCP")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	portSet := false
+	portSet, tokenSet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "port" {
+		switch f.Name {
+		case "port":
 			portSet = true
+		case "token":
+			tokenSet = true
 		}
 	})
+	tok, err := resolveServeToken(*token, tokenSet, *tokenFile)
+	if err != nil {
+		return err
+	}
 	c := NewClient(LoadConfig())
 	ln, endpoint, err := serveListener(*port, portSet, *unixSocket)
 	if err != nil {
@@ -521,7 +554,7 @@ func CmdServe(args []string) error {
 		// compute-heavy GETs. See docs/operations.md §7.
 		WriteTimeout: 120 * time.Second,
 		IdleTimeout:  60 * time.Second,
-		Handler:      BuildMux(c, *token),
+		Handler:      BuildMux(c, tok),
 	}
 	return srv.Serve(ln)
 }

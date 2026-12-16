@@ -95,9 +95,13 @@ Usage:
   aglog review [--days N]
   aglog workstream [--project P] [--days N]
   aglog graph [--days N]
-  aglog serve [--port 8787] [--token SECRET] [--unix-socket PATH]
-                                                  unix socket replaces
-                                                  loopback TCP (0600, dir 0700)
+  aglog serve [--port 8787] [--token SECRET | --token-file PATH]
+              [--unix-socket PATH]
+                                                  token source: --token-file,
+                                                  else --token, else
+                                                  AGLOG_TOKEN env; unix socket
+                                                  replaces loopback TCP
+                                                  (0600, dir 0700)
   aglog mcp                                      MCP stdio server (tools:
                                                  aglog_query, aglog_log,
                                                  aglog_know, aglog_artifact,
@@ -128,6 +132,7 @@ Model/provider telemetry (legacy vs derived):
   non-empty host, and reject userinfo/query/fragment.
 
 Env: AGLOG_URL AGLOG_USER AGLOG_KEY AGLOG_ACCOUNT AGLOG_DB
+      AGLOG_TOKEN (serve auth; --token-file/--token override)
       AGLOG_ADOPT_OWNER (optional, migration 006: adopt tenant-less agents
       to this human at migrate time)
 `

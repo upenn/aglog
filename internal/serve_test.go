@@ -1600,3 +1600,56 @@ func TestServeListenerTransports(t *testing.T) {
 		t.Fatalf("default transport must be loopback TCP, got %q", endpoint)
 	}
 }
+
+func TestResolveServeToken(t *testing.T) {
+	writeToken := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	tests := []struct {
+		name      string
+		token     string
+		tokenSet  bool
+		tokenFile func(t *testing.T) string
+		env       string
+		want      string
+		wantErr   string
+	}{
+		{name: "no source", want: ""},
+		{name: "env", env: "envtok", want: "envtok"},
+		{name: "flag beats env", token: "flagtok", tokenSet: true, env: "envtok", want: "flagtok"},
+		{name: "explicit empty flag beats env", tokenSet: true, env: "envtok", want: ""},
+		{name: "file", tokenFile: func(t *testing.T) string { return writeToken(t, "filetok\n") }, want: "filetok"},
+		{name: "file CRLF", tokenFile: func(t *testing.T) string { return writeToken(t, "filetok\r\n") }, want: "filetok"},
+		{name: "file beats env", tokenFile: func(t *testing.T) string { return writeToken(t, "filetok") }, env: "envtok", want: "filetok"},
+		{name: "token and file conflict", token: "x", tokenSet: true, tokenFile: func(t *testing.T) string { return writeToken(t, "y") }, wantErr: "mutually exclusive"},
+		{name: "empty file", tokenFile: func(t *testing.T) string { return writeToken(t, "\n") }, wantErr: "is empty"},
+		{name: "missing file", tokenFile: func(t *testing.T) string { return filepath.Join(t.TempDir(), "nope") }, wantErr: "read token file"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGLOG_TOKEN", tc.env)
+			var tf string
+			if tc.tokenFile != nil {
+				tf = tc.tokenFile(t)
+			}
+			got, err := resolveServeToken(tc.token, tc.tokenSet, tf)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("want %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
