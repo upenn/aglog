@@ -489,8 +489,9 @@ left a stale socket that the next start replaced and served from.
 The shell expands `~`; supervisors should pass an absolute path.
 
 **Bearer-token sources.** `aglog serve` accepts its token from
-`--token-file PATH` (recommended: the file holds the raw token only, a
-trailing newline is stripped, keep it 0600), an explicit `--token
+`--token-file PATH` (recommended: the file holds the raw token only,
+stray trailing line endings (CR/LF) are trimmed, keep it 0600), an
+explicit `--token
 SECRET`, or the `AGLOG_TOKEN` environment variable, in that precedence.
 `--token` and `--token-file` are mutually exclusive; an explicit flag
 overrides the environment. With none set, the API is unauthenticated
@@ -498,7 +499,7 @@ overrides the environment. With none set, the API is unauthenticated
 the secret in argv, where local process listings expose it; prefer
 `--token-file` for supervised or long-running daemons.
 
-**TESTED** (2026-12-16): `--token-file` (trailing newline stripped) and
+**TESTED** (2026-12-16): `--token-file` (trailing CR/LF trimmed) and
 `AGLOG_TOKEN` both authenticate (200); absent/wrong credentials → 401;
 `--token` + `--token-file` is refused.
 
