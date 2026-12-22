@@ -485,9 +485,10 @@ func serveListener(port int, portSet bool, unixSocket string) (net.Listener, str
 // resolveServeToken picks the bearer-token source: --token-file, then an
 // explicitly-set --token, then AGLOG_TOKEN. An explicit flag overrides
 // the environment; --token and --token-file are mutually exclusive. The
-// file holds the raw token only; stray trailing line endings are
-// trimmed (strings.TrimRight takes a cutset, not a suffix: every
-// trailing '\r' and '\n' character goes, not just one line ending).
+// file holds the raw token only; stray trailing line terminators are
+// trimmed (strings.TrimRight takes a cutset, not a suffix: any mix of
+// trailing '\r' and '\n' characters is removed, not just one line
+// terminator).
 func resolveServeToken(token string, tokenSet bool, tokenFile string) (string, error) {
 	if tokenFile != "" {
 		if tokenSet {
@@ -514,7 +515,7 @@ func CmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	port := fs.Int("port", 8787, "listen port")
 	token := fs.String("token", "", "require Authorization: Bearer TOKEN (or AGLOG_TOKEN)")
-	tokenFile := fs.String("token-file", "", "read the bearer token from PATH (raw; trailing CR/LF trimmed)")
+	tokenFile := fs.String("token-file", "", "read the bearer token from PATH (raw; trailing line terminators trimmed)")
 	unixSocket := fs.String("unix-socket", "", "listen on unix domain socket PATH instead of loopback TCP")
 	if err := fs.Parse(args); err != nil {
 		return err
